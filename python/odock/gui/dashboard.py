@@ -50,7 +50,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from string import Template
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
@@ -4231,6 +4231,96 @@ class CampaignItem:
             parts.append(f"{self.elapsed():.0f} s")
         return " · ".join(parts)
 
+    # -- session round-trip -------------------------------------------------
+
+    def to_state(self) -> Dict[str, Any]:
+        """A JSON-safe record for the session file.
+
+        The protocol travels as its own document (``protocol.to_dict``) so a
+        restored item runs with exactly the settings it was queued with.  A
+        campaign that was still ``running`` is serialised as ``stopped``: a new
+        process cannot own that worker, and calling it running would be a lie
+        about work that is not happening.  ``Restart`` re-queues it so screen's
+        resume rule docks only the molecules whose rows are not on disk.
+        """
+        protocol_state = None
+        if self.protocol is not None:
+            try:
+                protocol_state = self.protocol.to_dict()
+            except Exception:  # pragma: no cover - a malformed protocol cannot run anyway
+                protocol_state = None
+        return {
+            "label": str(self.label),
+            "outdir": str(self.outdir),
+            "receptor": str(self.receptor) if self.receptor is not None else None,
+            "library": str(self.library) if self.library is not None else None,
+            "protocol": protocol_state,
+            "state": "stopped" if self.state == "running" else self.state,
+            "done": int(self.done),
+            "total": int(self.total),
+            "failures": int(self.failures),
+            "best": None if self.best is None else float(self.best),
+            "error": str(self.error),
+            "started": float(self.started),
+            "finished": float(self.finished),
+        }
+
+    @classmethod
+    def from_state(cls, payload: Mapping[str, Any]) -> Optional["CampaignItem"]:
+        """Rebuild one runnable item from :meth:`to_state`, or ``None``.
+
+        Refuses (rather than inventing) a record without a label, output
+        directory, receptor, library, or a protocol this build can read.  The
+        queue skips such a record and restores the rest; a corrupt session entry
+        must not make the whole restore fail.
+        """
+        if not isinstance(payload, Mapping):
+            return None
+        label = str(payload.get("label") or "").strip()
+        outdir = payload.get("outdir")
+        receptor = payload.get("receptor")
+        library = payload.get("library")
+        protocol_data = payload.get("protocol")
+        if not label or not outdir or not receptor or not library:
+            return None
+        if not isinstance(protocol_data, Mapping):
+            return None
+        try:
+            from .. import protocol as _protocol
+
+            protocol_document = _protocol.Protocol.from_dict(protocol_data)
+        except Exception:
+            return None
+        state = str(payload.get("state") or "queued")
+        if state not in CAMPAIGN_STATES:
+            state = "queued"
+        if state == "running":
+            state = "stopped"
+        item = cls(
+            label=label,
+            outdir=Path(str(outdir)),
+            receptor=Path(str(receptor)),
+            library=Path(str(library)),
+            protocol=protocol_document,
+            state=state,
+        )
+        try:
+            item.done = max(0, int(payload.get("done") or 0))
+            item.total = max(0, int(payload.get("total") or 0))
+            item.failures = max(0, int(payload.get("failures") or 0))
+            best = payload.get("best")
+            item.best = None if best is None else float(best)
+            item.started = float(payload.get("started") or 0.0)
+            item.finished = float(payload.get("finished") or 0.0)
+        except (TypeError, ValueError):
+            # Counters are display facts; a corrupt one does not make the
+            # campaign path or protocol unreadable, so reset the offending value.
+            item.done = item.total = item.failures = 0
+            item.best = None
+            item.started = item.finished = 0.0
+        item.error = str(payload.get("error") or "")
+        return item
+
 
 @dataclass
 class CampaignStats:
@@ -4356,6 +4446,49 @@ class CampaignQueue:
         self.items = []
         self._current = None
         self.paused = False
+
+    # -- session round-trip -------------------------------------------------
+
+    def to_state(self) -> Dict[str, Any]:
+        """Serialise the queue for the workbench session file.
+
+        Only runnable items (a receptor, a library and a protocol document) are
+        stored; a display-only item with no protocol could never run after a
+        restore and is dropped rather than restored as a permanent failure.
+        """
+        items = []
+        for item in self.items:
+            if item.protocol is None or item.receptor is None or item.library is None:
+                continue
+            items.append(item.to_state())
+        return {"version": 1, "paused": bool(self.paused), "items": items}
+
+    def load_state(self, payload: Any) -> List[CampaignItem]:
+        """Replace the queue from :meth:`to_state`; return the restored items.
+
+        A restored queue is held **paused** whenever it contains unfinished work
+        (or was paused when saved), so restoring a session can never start a
+        docking campaign by itself.  The caller releases it with Resume.  An
+        invalid item is skipped; a missing or malformed payload clears the queue
+        without raising.
+        """
+        self.items = []
+        self._current = None
+        self.paused = False
+        if not isinstance(payload, Mapping):
+            return []
+        restored: List[CampaignItem] = []
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, (list, tuple)):
+            raw_items = []
+        for raw in raw_items:
+            item = CampaignItem.from_state(raw)
+            if item is not None:
+                self.items.append(item)
+                restored.append(item)
+        unfinished = any(item.state != "done" for item in restored)
+        self.paused = bool(unfinished or (self.items and payload.get("paused")))
+        return restored
 
     def pause(self) -> None:
         """Finish the running campaign, then hold every queued item.

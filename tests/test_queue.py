@@ -484,3 +484,168 @@ def test_pause_holds_the_next_real_campaign_until_resume(qapp, workbench, tmp_pa
     assert second.state == "done", second.error
     written = screen.read_records(tmp_path / "second" / "results.jsonl")
     assert len(written) == 2 and all(row.status == "ok" for row in written)
+
+# ---------------------------------------------------------------------------
+# The queue in the session file (0.5.3)
+# ---------------------------------------------------------------------------
+
+
+def test_queue_state_round_trips_items_protocols_and_a_hold(workbench, tmp_path):
+    """to_state/load_state keep the runnable items and their protocol documents."""
+    document = _tiny_protocol(workbench)
+    queue = dashboard.CampaignQueue()
+    done = queue.add(dashboard.CampaignItem(
+        label="done", outdir=tmp_path / "done", receptor=RECEPTOR, library=LIBRARY,
+        protocol=document, state="done", done=2, total=2, failures=0, best=-7.1,
+    ))
+    running = queue.add(dashboard.CampaignItem(
+        label="running", outdir=tmp_path / "running", receptor=RECEPTOR,
+        library=LIBRARY, protocol=document, state="running", done=1, total=2,
+    ))
+    queued = queue.add(dashboard.CampaignItem(
+        label="queued", outdir=tmp_path / "queued", receptor=RECEPTOR,
+        library=LIBRARY, protocol=document, state="queued",
+    ))
+
+    state = json.loads(json.dumps(queue.to_state()))  # must be JSON-safe
+    assert state["version"] == 1 and state["paused"] is False
+    assert [item["label"] for item in state["items"]] == ["done", "running", "queued"]
+    by_label = {item["label"]: item for item in state["items"]}
+    assert by_label["running"]["state"] == "stopped", "a past process cannot be 'running'"
+    assert isinstance(by_label["queued"]["protocol"], dict)
+    assert by_label["done"]["best"] == pytest.approx(-7.1)
+    assert by_label["queued"]["outdir"] == str(queued.outdir)
+
+    restored = dashboard.CampaignQueue()
+    loaded = restored.load_state(state)
+    assert [item.label for item in loaded] == ["done", "running", "queued"]
+    assert [item.state for item in loaded] == ["done", "stopped", "queued"]
+    assert all(item.protocol.hash() == document.hash() for item in loaded)
+    assert loaded[0].done == 2 and loaded[0].best == pytest.approx(-7.1)
+    assert loaded[1].done == 1 and loaded[2].total == 0
+    # Unfinished work comes back held: restoring never starts docking by itself.
+    assert restored.paused is True
+    assert restored.next_item() is None
+    restored.resume()
+    next_item = restored.next_item()
+    assert next_item is not None and next_item.label == "queued"
+
+    # An all-done queue restores unpaused unless its saved pause was on.
+    done_only = dashboard.CampaignQueue()
+    item = done_only.add(dashboard.CampaignItem(
+        label="finished", outdir=tmp_path / "f", receptor=RECEPTOR, library=LIBRARY,
+        protocol=document, state="done", done=2, total=2,
+    ))
+    plain = json.loads(json.dumps(done_only.to_state()))
+    check = dashboard.CampaignQueue()
+    assert len(check.load_state(plain)) == 1 and check.paused is False
+    plain["paused"] = True
+    assert len(check.load_state(plain)) == 1 and check.paused is True
+    assert check.load_state(None) == [] and check.paused is False and len(check) == 0
+
+
+def test_queue_state_skips_invalid_items_and_keeps_the_runnable_ones(workbench, tmp_path):
+    """One corrupt entry cannot take the rest of the queue with it."""
+    document = _tiny_protocol(workbench)
+    queue = dashboard.CampaignQueue()
+    queue.add(dashboard.CampaignItem(
+        label="good", outdir=tmp_path / "good", receptor=RECEPTOR, library=LIBRARY,
+        protocol=document, state="queued",
+    ))
+    state = queue.to_state()
+    good = state["items"][0]
+    state["items"] += [
+        "not a mapping",
+        {"label": "no-protocol", "outdir": str(tmp_path / "x"), "receptor": str(RECEPTOR), "library": str(LIBRARY)},
+        {**good, "label": "bad-protocol", "protocol": {"kind": "wrong"}},
+        {**good, "label": "no-library", "library": None},
+        {**good, "label": "bad-counters", "done": "many", "best": "nope"},
+    ]
+    restored = dashboard.CampaignQueue()
+    loaded = restored.load_state(state)
+    assert [item.label for item in loaded] == ["good", "bad-counters"]
+    assert loaded[1].done == 0 and loaded[1].best is None
+    assert restored.paused is True  # queued work still holds on restore
+
+    # A non-list `items` is malformed, not iterable material: clear, never raise.
+    for bad_items in (5, "nope", {"label": "x"}):
+        weird = {"version": 1, "paused": True, "items": bad_items}
+        assert restored.load_state(weird) == []
+        assert len(restored) == 0 and restored.paused is False
+
+
+def test_the_queue_travels_with_the_session_and_waits_for_resume(qapp, tmp_path):
+    """Saving and restoring the workbench keeps the campaign list; nothing auto-starts."""
+    from odock.gui import i18n
+    from odock.gui.app import DockingWorkbench
+
+    store = dashboard.SessionStore(tmp_path / "session.json")
+    first = DockingWorkbench(
+        receptor=RECEPTOR.read_text(encoding="utf-8"),
+        ligand=(REPO / "demo" / "systems" / "3ptb" / "ligand.pdbqt").read_text(encoding="utf-8"),
+        session=store,
+    )
+    try:
+        document = _tiny_protocol(first)
+        item = dashboard.CampaignItem(
+            label="session-run", outdir=tmp_path / "campaign", receptor=RECEPTOR,
+            library=LIBRARY, protocol=document,
+        )
+        first.queue_model.add(item)
+        first.queue_model.begin(item)  # a campaign "running" when the window closes
+        assert first.save_session() is True
+    finally:
+        first.close()
+
+    payload = json.loads(store.path.read_text(encoding="utf-8"))
+    saved = payload["queue"]
+    assert saved["items"][0]["label"] == "session-run"
+    assert saved["items"][0]["state"] == "stopped", "a closed process cannot still be running"
+    assert saved["items"][0]["protocol"]["name"] == document.name
+
+    # A bare window closed without touching anything must not erase that queue.
+    bare = DockingWorkbench(session=store)
+    try:
+        assert bare.save_session() is True
+    finally:
+        bare.close()
+    payload = json.loads(store.path.read_text(encoding="utf-8"))
+    assert payload["queue"]["items"][0]["label"] == "session-run"
+
+    second = DockingWorkbench(session=store)
+    try:
+        calls = []
+
+        def fake_start():
+            # The real _queue_start_next asks the model; the hold is what stops it.
+            if not second.queue_model.paused:
+                calls.append("start")
+
+        second._queue_start_next = fake_start
+        assert second.restore_session() is True
+        qapp.processEvents()
+        restored = second.queue_model
+        assert [i.label for i in restored] == ["session-run"]
+        assert restored[0].state == "stopped"
+        assert restored.paused is True
+        assert restored[0].outdir == tmp_path / "campaign"
+        assert restored[0].protocol.hash() == document.hash()
+        assert restored[0].receptor == RECEPTOR and restored[0].library == LIBRARY
+        assert second.queue_pause_button.text() == i18n.tr("btn.queue_resume")
+        expected_log = i18n.tr("log.queue_restored", n=1, state=i18n.tr("queue.paused"))
+        assert expected_log in second.log.toPlainText()
+        assert second.queue_table.rowCount() == 1
+        assert calls == [], "restoring must not start a campaign"
+
+        # Restart requeues the stopped item but respects the restored hold.
+        second._queue_restart()
+        qapp.processEvents()
+        assert restored[0].state == "queued" and restored.paused is True
+        assert calls == []
+        # Only Resume releases it, through the same button path as a normal pause.
+        second.queue_pause_button.click()
+        qapp.processEvents()
+        assert restored.paused is False
+        assert calls == ["start"]
+    finally:
+        second.close()

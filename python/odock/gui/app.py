@@ -34,7 +34,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
@@ -9650,6 +9650,10 @@ class DockingWorkbench(QtWidgets.QMainWindow):
                 "central": list(self.central_splitter.sizes()),
                 "pose": list(self.pose_splitter.sizes()),
             },
+            # Runnable queued campaigns travel with the session, so closing the
+            # window no longer discards the list. A restored queue is held paused
+            # while it has unfinished work; nothing starts without Resume.
+            "queue": self.queue_model.to_state(),
         }
         if self.session is not None and not self.scene.has_content():
             previous = self.session.payload
@@ -9663,6 +9667,10 @@ class DockingWorkbench(QtWidgets.QMainWindow):
                     payload[key] = previous.get(key)
             if payload["box"] is None:
                 payload["box"] = previous.get("box")
+            # An empty bare window must not erase a queue saved by the last
+            # real session either.
+            if not payload["queue"].get("items") and previous.get("queue"):
+                payload["queue"] = previous["queue"]
         return payload
 
     def save_session(self) -> bool:
@@ -9782,6 +9790,21 @@ class DockingWorkbench(QtWidgets.QMainWindow):
         if isinstance(preset, str) and preset in dashboard.LAYOUT_PRESETS:
             self._preset = preset
             self._sync_appearance_actions()
+        queue_state = data.get("queue")
+        if isinstance(queue_state, Mapping):
+            worker = getattr(self, "_campaign_worker", None)
+            if worker is not None and worker.isRunning():
+                self._log(tr("log.queue_restore_busy"))
+            else:
+                restored_items = self.queue_model.load_state(queue_state)
+                self._refresh_queue()
+                if restored_items:
+                    paused = tr("queue.paused") if self.queue_model.paused else tr(
+                        "queue.state.queued"
+                    )
+                    self._log(
+                        tr("log.queue_restored", n=len(restored_items), state=paused)
+                    )
         name = None
         if self.session is not None:
             name = self.session.path.name

@@ -687,11 +687,27 @@ The controls around a running queue are deliberately different from one another:
 
 While paused the read-out starts with **"paused after the current campaign"**
 (`当前任务结束后暂停` in Chinese). The button then reads **`Resume`**; clicking it releases the next queued item immediately when the queue is idle, or
-lets the current campaign's finish start it. A pause is deliberately **not** cleared by `Restart` or by adding another item — resuming is an explicit act. The
-queue itself is in-memory: closing the workbench clears the list, while every
-campaign's files stay in its output directory and can be resumed by adding the
-same library and output directory again (or by `Restart` while the item is still
-listed).
+lets the current campaign's finish start it. A pause is deliberately **not** cleared by `Restart` or by adding another item — resuming is an explicit act.
+
+The queue is saved with the session: the runnable items (label, receptor,
+library, output directory, **the complete protocol document**, counters and
+state) travel in `session.json` and come back with **File ▸ Restore session** on
+the next launch. Two safety rules govern the return:
+
+* a campaign that was still running when the window closed is restored as
+  **stopped**, never as "running" — the new process does not own that worker;
+  `Restart` re-queues it so `screen` resumes only the molecules not already in
+  `results.jsonl`;
+* a restored queue is held **paused** whenever it contains unfinished work (or
+  was paused when saved), so restoring a session never begins docking by itself.
+  Click **`Restart`** to re-queue stopped/failed items and **`Resume`** to release
+  them; finished items return as `done`. A corrupt queue entry is skipped instead
+  of failing the whole restore, and a bare window closed without loading anything
+  keeps the previous session's queue rather than erasing it.
+
+Without a session file (for example `ODOCK_SESSION_FILE` pointing nowhere) the
+queue lives only while the window is open; every campaign's files still stay in
+its output directory.
 
 #### Comparing two poses
 

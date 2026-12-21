@@ -4,6 +4,51 @@ All notable changes to OpenDocking are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.3 — 2026-12-22
+
+A **patch** release: the workbench campaign queue now survives closing the
+workbench. Previously the queue was in-memory, so a long list of libraries was
+lost on exit even though each campaign's files were safe on disk; now the
+runnable items travel in the session file and return with the restore.
+
+### The queue is part of the session, and a restored queue never starts itself
+
+* **`CampaignItem.to_state()` / `from_state()`** serialise label, outdir,
+  receptor, library, the **complete protocol document** (`Protocol.to_dict`),
+  state, counters, best affinity, error and timing as JSON-safe values. A campaign
+  that was `running` is written as **`stopped`**: a closed process cannot own that
+  worker, and `Restart` re-queues it so `screen`'s resume rule docks only the
+  molecules not already in `results.jsonl`.
+* **`CampaignQueue.to_state()` / `load_state()`** store only runnable items (with
+  a receptor, library and protocol document). Restoring keeps `done` items done and
+  **holds the queue paused** whenever there is unfinished work (or it was paused
+  when saved), so `restore_session()` can never start docking by itself; the user
+  releases it with `Restart` + `Resume`. `load_state` skips malformed/corrupt
+  entries instead of failing the whole session restore, and clears without raising
+  on a missing payload.
+* **`_session_payload`** carries `"queue"`; **`restore_session`** loads it and logs
+  `queue restored: N item(s) (…)`. If a campaign worker is live, the queue is left
+  untouched and the log says `queue not restored: a campaign is running`. A bare
+  window closed without loading anything preserves the previous session's queue,
+  the same way it already preserves the receptor/ligand paths.
+* **Translations** add two keys to each language (`log.queue_restored`,
+  `log.queue_restore_busy`), bringing both tables to **843 keys**.
+
+### Verified
+
+* `tests/test_queue.py` gains three tests: a JSON round-trip of done / running /
+  queued items proving protocol hashes and counters survive and `running` becomes
+  `stopped`; corrupt-entry handling proving invalid protocols, missing fields and
+  bad counters cannot take the good items with them; and a real two-window session
+  test proving the item, its protocol hash and paths come back through
+  `SessionStore`, a bare window does not erase the queue, the restored queue is
+  paused with the Resume label and restore log, `Restart` requeues but stays
+  paused, and clicking Resume releases the hold.
+* Regression: `tests/test_queue.py` **17 passed** in 59.6 s;
+  `tests/test_i18n.py tests/test_queue.py tests/test_dashboard.py` -> **156
+  passed** in 87.0 s; full `tests/` -> **2245 passed, 1 skipped, 0 failed** in
+  1683.95 s (28:03).
+
 ## 0.5.2 — 2026-12-22
 
 A **patch** release: the workbench campaign queue can be paused **between**

@@ -1030,6 +1030,8 @@ EN: Dict[str, str] = {
     "log.queue_item": "queue: {label} {state}",
     "log.queue_paused": "queue: paused after the current campaign",
     "log.queue_resumed": "queue: resumed",
+    "log.queue_restored": "queue restored: {n} item(s) ({state})",
+    "log.queue_restore_busy": "queue not restored: a campaign is running",
     # Viewer annotations and undo/redo. These were written against the call
     # sites in app.py while that feature was being added, so the placeholders
     # are the ones the code passes; the wording is deliberately plain.
@@ -2029,6 +2031,8 @@ ZH: Dict[str, str] = {
     "log.queue_item": "队列：{label} {state}",
     "log.queue_paused": "队列：当前任务结束后暂停",
     "log.queue_resumed": "队列：已继续",
+    "log.queue_restored": "队列已恢复：{n} 项（{state}）",
+    "log.queue_restore_busy": "队列未恢复：当前有任务在运行",
     "annotation.default": "标注",
     "annotation.empty": "当前没有可标注的对象",
     "annotation.on_measurement": "测量 {index}",
