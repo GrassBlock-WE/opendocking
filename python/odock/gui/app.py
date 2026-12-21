@@ -2605,6 +2605,9 @@ class DockingWorkbench(QtWidgets.QMainWindow):
         self.queue_add_protocol_button = self._act_row_button(
             row, tr("btn.queue_add_protocol"), self._queue_add_protocol
         )
+        self.queue_pause_button = self._act_row_button(
+            row, tr("btn.queue_pause"), self._queue_toggle_pause
+        )
         self.queue_stop_button = self._act_row_button(
             row, tr("btn.queue_stop"), self._queue_stop
         )
@@ -2632,26 +2635,36 @@ class DockingWorkbench(QtWidgets.QMainWindow):
         table.set_items(items)
         stats = dashboard.campaign_stats(items)
         if stats.total:
-            self.queue_campaign.setText(
-                tr(
-                    "queue.campaign",
-                    done=stats.done,
-                    total=stats.total,
-                    best=stats.best_text(),
-                    rate=stats.rate_text(),
-                    eta=stats.eta_text(),
-                    failures=stats.failures,
-                )
+            readout = tr(
+                "queue.campaign",
+                done=stats.done,
+                total=stats.total,
+                best=stats.best_text(),
+                rate=stats.rate_text(),
+                eta=stats.eta_text(),
+                failures=stats.failures,
             )
         elif items:
             # No denominators yet: the dockable count arrives with screen's own run
             # manifest, and inventing one would be a fake progress bar.
-            self.queue_campaign.setText(
-                tr(f"queue.state.{items[0].state}")
-            )
+            readout = tr(f"queue.state.{items[0].state}")
+        else:
+            readout = ""
+        if self.queue_model.paused:
+            note = tr("queue.paused")
+            readout = f"{note} · {readout}" if readout else note
+        self.queue_campaign.setText(readout)
         stop = getattr(self, "queue_stop_button", None)
         if stop is not None:
             stop.setEnabled(self.queue_model.current is not None)
+        pause = getattr(self, "queue_pause_button", None)
+        if pause is not None:
+            pause.setText(
+                tr("btn.queue_resume" if self.queue_model.paused else "btn.queue_pause")
+            )
+            # A paused empty queue must still be resumable, or the control would
+            # be stuck disabled after the last item was removed.
+            pause.setEnabled(bool(items) or self.queue_model.paused)
         self._collect_campaign_state(self.queue_model.current)
 
     def _collect_campaign_state(self, item) -> None:
@@ -2881,6 +2894,25 @@ class DockingWorkbench(QtWidgets.QMainWindow):
         self._refresh_queue()
         # A failure is a row, not a stop: the queue continues.
         self._queue_start_next()
+
+    def _queue_toggle_pause(self) -> None:
+        """Hold the queue between campaigns, or let the next queued one start.
+
+        Pausing never interrupts the running campaign: its worker keeps going and
+        its rows keep landing.  When it finishes, ``_queue_start_next`` asks the
+        model for the next item, gets ``None`` because the queue is paused, and the
+        remaining items stay ``queued``.  Resuming starts the next one immediately
+        if the queue is idle, or lets the current one's finish start it.
+        """
+        if self.queue_model.paused:
+            self.queue_model.resume()
+            self._log(tr("log.queue_resumed"))
+            self._refresh_queue()
+            self._queue_start_next()
+        else:
+            self.queue_model.pause()
+            self._log(tr("log.queue_paused"))
+            self._refresh_queue()
 
     def _queue_stop(self) -> None:
         """Stop the running campaign the way Ctrl-C does; finished rows stay."""

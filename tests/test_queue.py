@@ -325,3 +325,162 @@ def test_the_queue_shows_screen_refusals_verbatim(workbench, tmp_path):
     message = str(excinfo.value)
     assert "changed since this output directory was written" in message
     assert "--no-resume" in message
+
+# ---------------------------------------------------------------------------
+# Pausing the queue between campaigns (0.5.2)
+# ---------------------------------------------------------------------------
+
+
+def test_pause_lets_the_running_campaign_finish_then_holds_the_rest():
+    """Pause is a hold, not a stop: the current campaign finishes untouched."""
+    queue = dashboard.CampaignQueue()
+    first = queue.add(dashboard.CampaignItem(label="first", outdir=Path("out/first")))
+    second = queue.add(dashboard.CampaignItem(label="second", outdir=Path("out/second")))
+    third = queue.add(dashboard.CampaignItem(label="third", outdir=Path("out/third")))
+
+    assert queue.next_item() is first
+    queue.pause()
+    queue.pause()  # idempotent
+    assert queue.paused is True
+    assert queue.current is first, "pause must not detach the running campaign"
+    assert first.state == "running"
+    assert queue.next_item() is None
+
+    # The running campaign completes normally; its finish cannot release the rest.
+    queue.finish(first, state="done")
+    assert (first.state, second.state, third.state) == ("done", "queued", "queued")
+    assert queue.current is None
+    assert queue.next_item() is None, "a paused queue must not hand out the next item"
+    assert queue.counts()["queued"] == 2
+    assert len(queue) == 3, "pausing removes nothing"
+
+    queue.resume()
+    assert queue.paused is False
+    assert queue.next_item() is second
+    assert second.state == "running" and third.state == "queued"
+
+
+def test_pausing_an_idle_queue_holds_items_until_resume_and_clear_resets_it():
+    queue = dashboard.CampaignQueue()
+    first = queue.add(dashboard.CampaignItem(label="first", outdir=Path("out/first")))
+    second = queue.add(dashboard.CampaignItem(label="second", outdir=Path("out/second")))
+
+    queue.pause()
+    assert queue.next_item() is None
+    assert first.state == "queued" and second.state == "queued"
+    assert queue.current is None
+
+    queue.resume()
+    assert queue.next_item() is first
+    queue.finish(first, state="done")
+    assert queue.next_item() is second
+
+    queue.pause()
+    queue.clear()
+    assert queue.paused is False and len(queue) == 0
+
+
+def test_restart_keeps_a_paused_queue_paused_until_explicit_resume():
+    """Re-queueing is not resuming; the user's hold survives a restart."""
+    queue = dashboard.CampaignQueue()
+    failed = queue.add(dashboard.CampaignItem(label="failed", outdir=Path("out/f")))
+    waiting = queue.add(dashboard.CampaignItem(label="waiting", outdir=Path("out/w")))
+    assert queue.next_item() is failed
+    queue.finish(failed, state="failed")
+
+    queue.pause()
+    requeued = queue.restart()
+    assert requeued == [failed]
+    assert failed.state == "queued" and waiting.state == "queued"
+    assert queue.paused is True
+    assert queue.next_item() is None
+    assert failed.state == "queued", "nothing may start while paused, not even after restart"
+
+    queue.resume()
+    assert queue.next_item() is failed
+    assert waiting.state == "queued"
+
+
+def test_the_pause_button_holds_queued_items_and_resume_starts_the_queue(
+    qapp, workbench, monkeypatch
+):
+    """The button is the model's pause/resume plus the readout, not a second state."""
+    from odock.gui import i18n
+
+    queue = workbench.queue_model
+    queue.clear()
+    starts = []
+    monkeypatch.setattr(workbench, "_queue_start_next", lambda: starts.append("start"))
+    first = queue.add(dashboard.CampaignItem(label="one", outdir=Path("out/one")))
+    second = queue.add(dashboard.CampaignItem(label="two", outdir=Path("out/two")))
+    workbench._refresh_queue()
+    button = workbench.queue_pause_button
+
+    assert button.isEnabled()
+    assert button.text() == i18n.tr("btn.queue_pause")
+    button.click()
+    qapp.processEvents()
+    assert queue.paused is True
+    assert button.text() == i18n.tr("btn.queue_resume")
+    assert i18n.tr("queue.paused") in workbench.queue_campaign.text()
+    assert queue.next_item() is None
+    assert (first.state, second.state) == ("queued", "queued")
+    assert i18n.tr("log.queue_paused") in workbench.log.toPlainText()
+
+    button.click()
+    qapp.processEvents()
+    assert queue.paused is False
+    assert button.text() == i18n.tr("btn.queue_pause")
+    assert i18n.tr("queue.paused") not in workbench.queue_campaign.text()
+    assert starts == ["start"], "resume must ask the queue to start the next item"
+    assert i18n.tr("log.queue_resumed") in workbench.log.toPlainText()
+
+    # An empty, unpaused queue cannot pause; an empty paused queue can still resume.
+    queue.clear()
+    workbench._refresh_queue()
+    assert not button.isEnabled()
+    queue.pause()
+    workbench._refresh_queue()
+    assert button.isEnabled() and button.text() == i18n.tr("btn.queue_resume")
+
+
+@pytest.mark.slow
+@needs_demo
+def test_pause_holds_the_next_real_campaign_until_resume(qapp, workbench, tmp_path):
+    """Two real campaigns: pausing holds the second with no output until resume."""
+    first = workbench.queue_campaign_item(
+        label="first",
+        protocol_document=_tiny_protocol(workbench),
+        receptor=RECEPTOR,
+        library=LIBRARY,
+        outdir=tmp_path / "first",
+    )
+    second = workbench.queue_campaign_item(
+        label="second",
+        protocol_document=_tiny_protocol(workbench),
+        receptor=RECEPTOR,
+        library=LIBRARY,
+        outdir=tmp_path / "second",
+    )
+    assert first.state == "running" and second.state == "queued"
+    workbench._queue_toggle_pause()
+    assert workbench.queue_model.paused is True
+    from odock.gui import i18n
+
+    assert workbench.queue_pause_button.text() == i18n.tr("btn.queue_resume")
+
+    assert _pump_until(qapp, lambda: first.state in ("done", "failed", "stopped"))
+    assert first.state == "done", first.error
+    assert second.state == "queued", "the next campaign must wait while paused"
+    assert workbench.queue_model.current is None
+    assert not (tmp_path / "second" / "results.jsonl").exists()
+    assert i18n.tr("queue.paused") in workbench.queue_campaign.text()
+
+    workbench.queue_pause_button.click()
+    qapp.processEvents()
+    assert workbench.queue_model.paused is False
+    assert second.state in ("queued", "running")
+    assert _pump_until(qapp, lambda: second.state in ("done", "failed", "stopped"))
+    assert second.state == "done", second.error
+    written = screen.read_records(tmp_path / "second" / "results.jsonl")
+    assert len(written) == 2 and all(row.status == "ok" for row in written)

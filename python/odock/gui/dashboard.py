@@ -4323,6 +4323,10 @@ class CampaignQueue:
     def __init__(self) -> None:
         self.items: List[CampaignItem] = []
         self._current: Optional[CampaignItem] = None
+        #: Queue-level hold between campaigns.  A pause never touches the running
+        #: campaign (Stop does that): it lets the current one finish and then
+        #: refuses to start the next queued item until ``resume`` is called.
+        self.paused: bool = False
 
     # -- container ---------------------------------------------------------
 
@@ -4351,6 +4355,21 @@ class CampaignQueue:
     def clear(self) -> None:
         self.items = []
         self._current = None
+        self.paused = False
+
+    def pause(self) -> None:
+        """Finish the running campaign, then hold every queued item.
+
+        Idempotent.  The running campaign is left alone on purpose: Pause is the
+        gentle control for "let this one finish, I am stepping away", while Stop
+        remains the one that interrupts a campaign mid-search.  ``next_item``
+        returns None while paused, so the finish handler cannot start the next.
+        """
+        self.paused = True
+
+    def resume(self) -> None:
+        """Allow the next queued item to start again.  Idempotent."""
+        self.paused = False
 
     # -- the state machine -------------------------------------------------
 
@@ -4363,8 +4382,12 @@ class CampaignQueue:
         return self.current is not None
 
     def next_item(self) -> Optional[CampaignItem]:
-        """Mark and return the next queued item, or ``None`` when there is none."""
-        if self.running:
+        """Mark and return the next queued item, or ``None`` when there is none.
+
+        A paused queue hands out nothing: items stay ``queued`` (not stopped,
+        not failed) until :meth:`resume`.  The running item, if any, is untouched.
+        """
+        if self.paused or self.running:
             return None
         for item in self.items:
             if item.state == "queued":
@@ -4437,7 +4460,8 @@ class CampaignQueue:
         skipped (its rows are on disk and screen would skip them anyway), while a
         ``stopped``/``failed`` one becomes ``queued`` again so its *unfinished*
         molecules are docked on the next pass. Nothing is deleted — deleting a
-        campaign is a separate, explicit act.
+        campaign is a separate, explicit act.  A paused queue stays paused: the
+        restart only re-classifies items, and resuming is its own explicit act.
         """
         requeued: List[CampaignItem] = []
         for item in self.items:

@@ -4,6 +4,55 @@ All notable changes to OpenDocking are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.2 — 2026-12-22
+
+A **patch** release: the workbench campaign queue can be paused **between**
+campaigns without interrupting the one that is running, and the queue finally has
+a section in the user guide.
+
+### Pause is a hold between campaigns, not a second Stop
+
+The queue had `Stop` (interrupt the running campaign) and `Restart` (requeue what
+did not finish), but no way to step away while the current campaign finishes and
+still keep the rest waiting. Clicking nothing let the next queued library start
+the moment the current one ended; clicking `Stop` killed work in progress. Those
+are now two distinct controls with one model behind them:
+
+* **`CampaignQueue.paused`** is queue-level state. `pause()`/`resume()` are
+  idempotent; `next_item()` returns `None` while paused and leaves every queued
+  item `queued` (not stopped, not failed); the running campaign is untouched.
+* **`Restart` does not resume.** It requeues `stopped`/`failed` items as before
+  but a paused queue stays paused until `Resume` is clicked; adding another
+  item while paused also leaves it queued. `clear()` resets the pause with the
+  items.
+* **The dock says so.** `Pause` / `Resume` is one button whose label follows the
+  state; the read-out is prefixed with **`paused after the current
+  campaign`** while held; an empty paused queue can still be resumed (never a
+  stuck disabled button); pausing with items logs
+  `queue: paused after the current campaign`, resuming logs `queue: resumed`.
+* **Translations** add 5 keys to each language (`btn.queue_pause`,
+  `btn.queue_resume`, `queue.paused`, `log.queue_paused`, `log.queue_resumed`),
+  bringing both tables to **841 keys**.
+
+### Verified
+
+* `tests/test_queue.py` -> **14 passed** in 56.4 s, including the new
+  `test_pause_holds_the_next_real_campaign_until_resume`: two real campaigns run
+  against the bundled 3PTB receptor/library through `screen.screen_ligands`; the
+  first finishes while paused, the second stays `queued` with no
+  `results.jsonl` on disk, and only clicking `Resume` runs it to `done`
+  with 2 `ok` rows read back by `screen.read_records`.
+* New model tests pin: pausing while a campaign runs leaves it `current` and
+  lets its finish leave the rest `queued`; an idle pause hands out nothing;
+  `resume` starts the next; `restart` does not clear the hold; `clear` resets it.
+* New GUI test pins the button label, read-out prefix, log messages, the
+  button's enabled state (including the empty paused queue), and that resuming
+  asks the queue to start the next item.
+* `tests/test_i18n.py` passes with the 5 new keys in both languages.
+* Regression after the change: `tests/test_i18n.py tests/test_queue.py
+  tests/test_dashboard.py` -> **153 passed** in 88.8 s; full `tests/` ->
+  **2242 passed, 1 skipped, 0 failed** in 1686.6 s (28:06).
+
 ## 0.5.1 — 2026-12-22
 
 A **patch** release: the 3-D renderer gained the opt-in controls needed to make a

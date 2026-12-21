@@ -658,6 +658,41 @@ convergence curve (a progress callback out of the Rust search) as a TODO.
 A cancelled run is still recorded, labelled as cancelled, and its partial pose
 list is drawn.
 
+#### The campaign queue: libraries, one campaign at a time
+
+`View ▸ Panels ▸ Campaign queue` docks the batch runner for **libraries**. One
+queue item is one `odock screen` campaign, and the queue drives the same
+`screen.screen_ligands` function the CLI does, so its output files and numbers are
+the campaign's own (`run.json`, `results.jsonl`, the pose files), not a copy kept
+for display.
+
+* **`Add library…`** takes a `.smi`/`.sdf` library and an output directory; it
+  runs against the receptor and box currently loaded in the workbench.
+* **`Add protocol…`** takes a saved protocol document, a library and an output
+  directory; its validation errors are reported before the item is queued.
+* The table lists **item / state / progress / best**. Progress is
+  `completed / dockable` once the campaign manifest exists; before that it is an
+  honest `0` rather than an invented denominator. The read-out below sums the
+  completed molecules, best affinity, measured rate, ETA and failure count.
+* **One campaign runs at a time.** A failing item is a `failed` row and the queue
+  still moves to the next; the message is `screen`'s own refusal.
+
+The controls around a running queue are deliberately different from one another:
+
+| control | what it does to the running campaign | what it does to the queued ones |
+|---|---|---|
+| **`Pause`** | lets it **finish normally** | holds them `queued`; none starts after the current one ends |
+| **`Stop`** | interrupts the search through `screen`'s own stop event; completed molecules and their rows stay on disk | leaves them alone |
+| **`Restart`** | nothing — it only re-classifies items | re-queues `stopped`/`failed` items so `screen` resumes their unfinished molecules; `done` items are skipped |
+
+While paused the read-out starts with **"paused after the current campaign"**
+(`当前任务结束后暂停` in Chinese). The button then reads **`Resume`**; clicking it releases the next queued item immediately when the queue is idle, or
+lets the current campaign's finish start it. A pause is deliberately **not** cleared by `Restart` or by adding another item — resuming is an explicit act. The
+queue itself is in-memory: closing the workbench clears the list, while every
+campaign's files stay in its output directory and can be resumed by adding the
+same library and output directory again (or by `Restart` while the item is still
+listed).
+
 #### Comparing two poses
 
 **Ctrl-click a second row** in the results table. The **Pose comparison** panel
