@@ -552,3 +552,107 @@ def test_contacts_to_a_hidden_receptor_are_not_drawn_at_all(context):
         fbo2.release()
     assert renderer.interactions_skipped == 0
     assert renderer.endpoint_atoms == 4
+
+# ---------------------------------------------------------------------------
+# dash gauge (0.5.1): one third weight scales core and outline together
+# ---------------------------------------------------------------------------
+
+
+def _captured_dash_radii(context, interactions, dash_scale):
+    """Radii arrays passed to ``_cylinders`` by the interaction pass, in order."""
+    from odock.gui import viewport as viewport_module
+    from odock.gui.structure import parse_pdbqt
+    from odock.gui.viewport import Camera, Renderer, Scene
+
+    receptor = parse_pdbqt(SCENE_PDBQT)[0].atoms
+    ligand = parse_pdbqt(LIGAND_PDBQT)[0].atoms
+    scene = Scene(receptor=receptor, ligand=ligand)
+    scene.style_protein = "spheres"
+    scene.style_ligand = "ball_stick"
+    scene.interactions = list(interactions)
+    scene.interaction_dash_scale = dash_scale
+    width, height = 320, 240
+    fbo = context.framebuffer(
+        color_attachments=[context.texture((width, height), 3)],
+        depth_attachment=context.depth_texture((width, height)),
+    )
+    renderer = Renderer(context, scene)
+    camera = Camera(distance=16.0, azimuth=0.6, elevation=0.3)
+    camera.target = (1.9, 1.9, 0.5)
+    captured = []
+    original = viewport_module._cylinders
+
+    def capture(starts, ends, radii, colours, **kwargs):
+        captured.append(np.asarray(radii, dtype=float).copy())
+        return original(starts, ends, radii, colours, **kwargs)
+
+    viewport_module._cylinders = capture
+    try:
+        fbo.use()
+        renderer.draw(camera, width, height)
+        context.finish()
+    finally:
+        viewport_module._cylinders = original
+        fbo.release()
+    return captured
+
+
+def test_one_third_dash_gauge_scales_core_and_outline_together(context):
+    """A third of the dash width means a third of both the core and its outline."""
+    interactions = [_Interaction("hbond", 0, 0), _Interaction("hydrophobic", 4, 1)]
+    full = _captured_dash_radii(context, interactions, 1.0)
+    thin = _captured_dash_radii(context, interactions, 1.0 / 3.0)
+    assert len(full) >= 2 and len(thin) == len(full), (len(full), len(thin))
+    # _draw_interaction_tubes draws the outline first, then the coloured core.
+    for index, label in ((0, "outline"), (1, "core")):
+        ratio = float(np.median(thin[index]) / np.median(full[index]))
+        assert ratio == pytest.approx(1.0 / 3.0, rel=0.02), f"{label} ratio {ratio:.3f}"
+    # The thin gauge still draws geometry, just smaller.
+    assert float(np.median(thin[1])) > 0.0
+    assert float(np.median(thin[0])) > float(np.median(thin[1]))
+
+
+def test_interaction_palette_overrides_only_the_named_kind(context):
+    """A scene-level interaction_palette recolours dashes without touching the table."""
+    from odock.gui import viewport as viewport_module
+    from odock.gui.structure import parse_pdbqt
+    from odock.gui.viewport import Camera, Renderer, Scene
+
+    receptor = parse_pdbqt(SCENE_PDBQT)[0].atoms
+    ligand = parse_pdbqt(LIGAND_PDBQT)[0].atoms
+    scene = Scene(receptor=receptor, ligand=ligand)
+    scene.style_protein = "spheres"
+    scene.style_ligand = "ball_stick"
+    scene.interactions = [_Interaction("hbond", 0, 0)]
+    scene.interaction_palette = {"hbond": (0.95, 0.90, 0.05, 0.98)}
+    width, height = 200, 150
+    fbo = context.framebuffer(
+        color_attachments=[context.texture((width, height), 3)],
+        depth_attachment=context.depth_texture((width, height)),
+    )
+    renderer = Renderer(context, scene)
+    camera = Camera(distance=16.0, azimuth=0.6, elevation=0.3)
+    camera.target = (1.9, 1.9, 0.5)
+    captured = []
+    original = viewport_module._cylinders
+
+    def capture(starts, ends, radii, colours, **kwargs):
+        captured.append(np.asarray(colours, dtype=float).copy())
+        return original(starts, ends, radii, colours, **kwargs)
+
+    viewport_module._cylinders = capture
+    try:
+        fbo.use()
+        renderer.draw(camera, width, height)
+        context.finish()
+    finally:
+        viewport_module._cylinders = original
+        fbo.release()
+    # Call 0 is the dark outline; call 1 is the coloured core, whose segments
+    # must all carry the scene override rather than the cyan global table entry.
+    assert len(captured) >= 2
+    core = captured[1]
+    assert core.shape[0] >= 1 and core.shape[1] == 3
+    assert np.allclose(core, (0.95, 0.90, 0.05), atol=1e-5)
+    # The global table is untouched: only the scene's dashes use the override.
+    assert INTERACTION_COLORS["hbond"] != (0.95, 0.90, 0.05, 0.98)

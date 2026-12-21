@@ -4,6 +4,62 @@ All notable changes to OpenDocking are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.1 — 2026-12-22
+
+A **patch** release: the 3-D renderer gained the opt-in controls needed to make a
+clean, publication-style figure without editing the renderer, and without changing
+the workbench's default look.
+
+### Reference-style figures are now a configuration, not a fork
+
+The figure that started this work had four separate requirements that all lived
+below the Scene API: yellow ball-and-stick ligand, **bond-only (键线式) sticks**
+for only the interacting residues, a quiet grey ribbon, and fine dashed contacts on
+a transparent canvas. Every one of them previously meant either a local patch or a
+post-processing script.
+
+| Scene attribute | Default | What it changes |
+|---|---|---|
+| `focus_protein_style` | `"ball_stick"` | the interacting residues can be `"sticks"` (bond only, no atom spheres) or `"wireframe"` |
+| `focus_protein_scale` / `focus_ligand_scale` | `1.0` / `1.0` | sphere radii of focused residues / the ligand, so an emphasised molecule stays sleek |
+| `focus_whole_ligand` | `False` | with a focus active, highlight **every** ligand atom uniformly instead of only the atoms a contact names |
+| `focus_protein_palette` / `focus_ligand_palette` | `None` | per-element RGB overrides for focused residues / ligand (bonds **and** spheres) |
+| `cartoon_color` | `None` | one uniform RGB for helix, strand and loop (`None` keeps the secondary-structure palette) |
+| `interaction_palette` | `None` | per-kind RGB/RGBA overrides for contact dashes and endpoint markers |
+| `interaction_dash_scale` | `1.0` | multiplies core **and** outline radius together; `1/3` gives a one-third-weight dash |
+| `light_from_camera` | `False` | a true headlight at `(0, 0, 1)` instead of the slightly upper-right key light |
+| `brightness` | `1.0` | exposure multiplier for every lit pass (spheres, meshes, overlays, dashes) |
+
+All defaults preserve the previous rendering exactly. The controls are honoured by
+the normal upload/draw path, not only by the standalone snapshot script.
+
+### Verified by tests that look at the pixels and the geometry
+
+* `tests/test_gui_viewport.py`: a whole-ligand focus with `focus_protein_style="sticks"`
+  on a black canvas renders yellow ligand pixels (>80) and teal residue pixels (>15),
+  with `focus_ligand_atoms == 5` and `focus_sphere_count == 5` (no receptor spheres);
+  `cartoon_color` collapses the mesh colour set to one RGB; `_light_view()` returns
+  `(0.35, 0.45, 0.82)` by default and `(0.0, 0.0, 1.0)` with the headlight, and
+  `brightness=1.3` raises the mean frame luminance by more than 4%.
+* `tests/test_viewport_interactions.py`: at `interaction_dash_scale=1/3` the measured
+  median tube radius of **both** the outline and the coloured core is 1/3 of the
+  full-weight tube (within 2%); a scene-level `interaction_palette` writes the
+  override RGB onto the drawn core while leaving the global `INTERACTION_COLORS`
+  table untouched.
+
+The full suite was also reconciled with the 0.5.0 box contract: two sequence tests
+still asserted the old single-box / read-only-box view. They now assert that a
+fresh window owns **no box** until the box control is ticked (then box 1 is created
+and unticking only hides it), and that a drag from the visible active box's `+x`
+face handle resizes it with the opposite face fixed as one undo step while orbit,
+pan, shift-drag and spin edits leave their own documented results. No runtime code
+was changed for that reconciliation. Measured after the change:
+
+* `tests/test_sequence.py` -> **53 passed**;
+* `tests/test_gui_viewport.py tests/test_viewport_interactions.py tests/test_dashboard.py`
+  -> **161 passed, 1 skipped**;
+* full `tests/` -> **2237 passed, 1 skipped, 0 failed** in 1325 s (22:05).
+
 ## 0.5.0 — 2026-10-20
 
 A **minor** release: the search box stopped being one thing and became a collection.

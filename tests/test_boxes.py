@@ -389,3 +389,181 @@ def test_undo_and_redo_cover_every_box_operation(window, qapp, action):
     assert window.redo() is True
     _pump(qapp, 10)
     assert window.boxes.fingerprint() == after, f"redo did not reapply {action}"
+
+def test_the_size_fields_step_coarsely(window):
+    """The report: "the size can only be adjusted within a small range".
+
+    Measured, the model records 20 -> 60 -> 150 -> 300 exactly and nothing clamps it, so the
+    limit was never the range: sizes and centres **shared** `setSingleStep(0.5)`, which makes
+    20 A -> 300 A **560 arrow presses**. That is what a user experiences as a range.
+
+    So the assertion is about the walk, not the maximum: a coarse move must be a plausible
+    number of presses, and the centre keeps the finer step it needs for steering.
+    """
+    for key in ("size_x", "size_y", "size_z"):
+        spin = window.spins[key]
+        assert spin.singleStep() >= 1.0, (key, spin.singleStep())
+        assert spin.isAccelerated(), key
+        presses = (300.0 - 20.0) / spin.singleStep()
+        assert presses <= 300, (key, presses)
+    for key in ("center_x", "center_y", "center_z"):
+        spin = window.spins[key]
+        assert spin.singleStep() == pytest.approx(0.5)
+        assert spin.minimum() == pytest.approx(-999.0)
+
+
+def test_the_size_field_cannot_show_a_value_the_model_would_change(window):
+    """The field and the model must agree about the floor.
+
+    `_push_box` floors a size at 2 A. A field that accepts 0 and then stores 2 is the
+    "I typed it and it changed by itself" shape, so the floor belongs on the field too.
+    """
+    spin = window.spins["size_x"]
+    spin.setValue(0.5)
+    assert spin.value() == pytest.approx(2.0)
+    window._push_box()
+    assert window.boxes.active().size[0] == pytest.approx(2.0)
+
+class _IdentityCamera:
+    """A camera whose MVP is the identity, so screen coordinates are exact by hand.
+
+    The point of the helper under test is arithmetic, not rendering, so a camera with no
+    GL behind it is not a shortcut -- it is what makes the tolerance assertable.
+    """
+
+    def view(self):
+        import numpy as np
+
+        return np.eye(4)
+
+    def projection(self, width, height):
+        import numpy as np
+
+        return np.eye(4)
+
+
+def test_a_screen_space_grab_radius_hits_the_handle_and_a_near_miss_does_not():
+    """The two halves of the same rule, and the second half is the one that matters.
+
+    With an identity camera a world point ``p`` lands at
+    ``((p.x + 1) / 2 * W, (1 - p.y) / 2 * H)``, so a handle at (0, 0, 0) is dead centre of a
+    400-pixel view and one at (0.5, 0, 0) is 100 px to the right.
+    """
+    viewport = pytest.importorskip("odock.gui.viewport")
+    camera = _IdentityCamera()
+    handles = [("x+", (0.5, 0.0, 0.0))]
+
+    assert viewport.box_handle_under_cursor(camera, 400, 400, 300.0, 200.0, handles) == "x+"
+
+    # A miss returns None, which is what lets the caller orbit. A radius that swallowed a
+    # near miss would make the camera un-rotatable anywhere near the box -- worse than
+    # having no handles at all.
+    assert viewport.box_handle_under_cursor(camera, 400, 400, 320.0, 200.0, handles) is None
+    # ... and the tolerance is a real number of pixels, not a hair's width.
+    assert viewport.box_handle_under_cursor(camera, 400, 400, 310.0, 200.0, handles) == "x+"
+
+
+def test_the_nearest_handle_wins_and_a_handle_behind_the_camera_never_does():
+    viewport = pytest.importorskip("odock.gui.viewport")
+    camera = _IdentityCamera()
+
+    # Two handles 2 px apart on screen: the nearer one must be chosen, so a crowded corner
+    # cannot make the grab depend on list order.
+    near = [("first", (0.5, 0.0, 0.0)), ("second", (0.51, 0.0, 0.0))]
+    assert viewport.box_handle_under_cursor(camera, 400, 400, 302.0, 200.0, near) == "second"
+
+    # A point behind the camera projects to a mirrored screen position, which would
+    # otherwise look like a perfectly good hit. An identity projection cannot show that --
+    # its w is always 1 -- so this needs a matrix whose w is the depth itself.
+    class _DepthCamera:
+        def view(self):
+            import numpy as np
+
+            return np.eye(4)
+
+        def projection(self, width, height):
+            import numpy as np
+
+            matrix = np.eye(4)
+            matrix[3] = [0.0, 0.0, 1.0, 0.0]
+            return matrix
+
+    depth = _DepthCamera()
+    behind = [("ghost", (0.5, 0.0, -2.0))]
+    sx, sy, w = viewport.project_to_screen(depth, 400, 400, (0.5, 0.0, -2.0))
+    assert w < 0.0, w
+    assert viewport.box_handle_under_cursor(depth, 400, 400, sx, sy, behind) is None
+
+# -- dragging a handle ------------------------------------------------------------
+
+
+def test_a_screen_drag_becomes_angstroms_along_the_axis():
+    """The conversion a handle drag needs, and the degenerate case it must refuse.
+
+    With an identity camera 1 world unit is ``width / 2`` pixels, so a 100 px drag on a
+    400 px view is 0.5 A. The z axis points at the camera there, where the projection of the
+    axis is a single point: refusing (0.0) is right, because dividing by a near-zero length
+    would make the box jump by an arbitrary amount.
+    """
+    viewport = pytest.importorskip("odock.gui.viewport")
+    camera = _IdentityCamera()
+    assert viewport.axis_drag_delta(camera, 400, 400, (0, 0, 0), 0, 100.0, 0.0) == pytest.approx(0.5)
+    assert viewport.axis_drag_delta(camera, 400, 400, (0, 0, 0), 2, 100.0, 0.0) == 0.0
+
+
+def test_a_handle_drag_resizes_with_the_opposite_face_fixed(window):
+    """A handle drag grows the box where it is pulled, not about its centre."""
+    before = window.boxes.active()
+    before_center, before_size = tuple(before.center), tuple(before.size)
+
+    window._on_box_resize_started()
+    for delta in (4.0, 9.0, 12.0):  # a real drag delivers many steps
+        window._on_box_resized(0, +1, delta)
+    window._on_box_resize_finished()
+
+    after = window.boxes.active()
+    assert after.size[0] == pytest.approx(before_size[0] + 12.0)
+    # The -x face is the anchor: it must not have moved by a single femtometre.
+    assert after.center[0] - after.size[0] / 2.0 == pytest.approx(
+        before_center[0] - before_size[0] / 2.0
+    )
+
+
+def test_one_drag_is_exactly_one_undo_step(window):
+    """Three move events must not become three undo entries.
+
+    This is the whole reason the drag records nothing until release: per-move recording would
+    make `Ctrl+Z` walk the drag backwards one pixel at a time, which is indistinguishable from
+    undo being broken.
+    """
+    before = window.boxes.fingerprint()
+    window._on_box_resize_started()
+    for delta in (3.0, 6.0, 9.0):
+        window._on_box_resized(1, -1, delta)
+    window._on_box_resize_finished()
+    assert window.boxes.fingerprint() != before
+
+    assert window.undo() is True
+    assert window.boxes.fingerprint() == before, "one drag must be one step, not three"
+
+
+def test_two_boxes_hold_two_different_sizes_after_a_drag(window):
+    """The assertion nobody had written, and the user's second sentence.
+
+    "Between two boxes you cannot adjust much" was measured to be false for the model, so the
+    missing proof was the one that says out loud: two boxes can hold two different sizes, and
+    dragging one leaves the other alone.
+    """
+    window._add_box()
+    window.box_list.setCurrentRow(1)
+    first, second = window.boxes.boxes[0], window.boxes.boxes[1]
+    assert first.id != second.id
+    first_size = tuple(first.size)
+
+    window._on_box_resize_started()
+    window._on_box_resized(0, +1, 5.0)
+    window._on_box_resize_finished()
+
+    assert tuple(window.boxes.boxes[0].size) == pytest.approx(first_size)
+    assert window.boxes.active().id == second.id
+    assert window.boxes.boxes[1].size[0] == pytest.approx(first_size[0] + 5.0)

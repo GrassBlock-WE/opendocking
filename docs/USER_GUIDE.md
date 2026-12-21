@@ -802,6 +802,36 @@ ignored.
   high-resolution PNG, so a saved figure carries the labels and the arcs that
   were on screen.
 
+#### Publication-style 3-D figures (script API)
+
+The renderer exposes opt-in styling on `odock.gui.viewport.Scene`; every default
+keeps the workbench look described above. The controls are most useful when
+rendering a figure from a small script with the offscreen workbench
+(`QT_QPA_PLATFORM=offscreen`):
+
+| attribute | default | effect |
+|---|---|---|
+| `focus_protein_style` | `"ball_stick"` | interacting residues as `"sticks"` (键线式, bonds only) or `"wireframe"` |
+| `focus_whole_ligand` | `False` | with an interaction focus active, highlight the complete ligand as ball-and-stick |
+| `focus_ligand_scale`, `focus_protein_scale` | `1.0` | ball-radius multipliers for the ligand / focused residues |
+| `focus_ligand_palette`, `focus_protein_palette` | `None` | per-element RGB overrides, e.g. `{"C": (0.90, 0.88, 0.04)}` for yellow ligand carbons |
+| `cartoon_color` | `None` | one uniform RGB for helix, strand and loop; `None` keeps the secondary-structure palette |
+| `interaction_palette` | `None` | per-kind RGB/RGBA overrides for contact dashes, e.g. `{"hbond": (0.97, 0.93, 0.05, 0.98)}` |
+| `interaction_dash_scale` | `1.0` | dash weight; `0.5` is half width, `1/3` one third (core and outline scale together) |
+| `light_from_camera` | `False` | `True` puts the key light at the camera (headlight) |
+| `brightness` | `1.0` | exposure multiplier for all lit passes |
+
+For a **reference-style figure** on a transparent or black canvas, combine a
+black `viewport.background`, `cartoon_color=(0.87, 0.87, 0.87)`,
+`focus_protein_style="sticks"`, `focus_whole_ligand=True`,
+`focus_protein_palette` / `focus_ligand_palette` (teal carbons for residues, yellow
+for the ligand), `interaction_palette` (yellow dashes), `light_from_camera=True`
+and a small `brightness` lift. To get an RGBA transparent snapshot, render the
+camera at 2× on pure black, downsample with Lanczos, and use the downsampled
+non-black coverage mask as alpha: the black-background frame is already
+premultiplied colour, so dividing by that alpha gives straight RGBA with
+anti-aliased edges.
+
 ### 5.6 Measuring, annotating, and undo
 
 #### What you can measure

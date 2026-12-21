@@ -19,10 +19,20 @@ Locally both flags are off and a missing dependency skips as before.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import pytest
+
+# GUI tests run head-less **by default**, not only on CI.
+#
+# The workbench fixtures call `show()`, and on a machine with a real display that paints a
+# window over whatever the user is doing — a test-suite side effect nobody asked for, and one
+# that looks like the application misbehaving. CI already exports this at the workflow level;
+# `setdefault` keeps that explicit value and gives a local run the same head-less behaviour.
+# It must be set before PyQt is imported anywhere, which is why it sits above the path setup.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "python") not in sys.path:

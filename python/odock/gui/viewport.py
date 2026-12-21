@@ -83,6 +83,7 @@ in vec2 v_quad;
 
 uniform mat4 u_proj;
 uniform vec3 u_light_view;
+uniform float u_brightness;
 uniform float u_alpha;
 
 // Camera-space front clip: fragments nearer to the camera than this are cut
@@ -129,7 +130,7 @@ void main() {
     float spec = pow(diff, 24.0) * 0.35;
     float rim = pow(1.0 - z, 2.5) * 0.30;
     vec3 color = dimmed(v_color, u_dim) * (0.28 + 0.78 * diff) + spec + rim;
-    fragColor = vec4(color, u_alpha);
+    fragColor = vec4(max(color, 0.0) * u_brightness, u_alpha);
 }
 """
 
@@ -199,6 +200,7 @@ in vec3 v_view_pos;
 in vec3 v_world_pos;
 
 uniform vec3 u_light_view;
+uniform float u_brightness;
 uniform float u_alpha;
 
 // Camera-space front clip, shared with the sphere pass (0 disables it).
@@ -233,7 +235,8 @@ void main() {
     float diff = abs(dot(normal, light));
     float spec = pow(diff, 24.0) * 0.28;
     float rim = pow(1.0 - diff, 3.0) * 0.12;
-    fragColor = vec4(dimmed(v_color, u_dim) * (0.34 + 0.72 * diff) + spec + rim, u_alpha);
+    vec3 color = dimmed(v_color, u_dim) * (0.34 + 0.72 * diff) + spec + rim;
+    fragColor = vec4(max(color, 0.0) * u_brightness, u_alpha);
 }
 """
 
@@ -590,6 +593,32 @@ class Scene:
     # -- appearance ---------------------------------------------------------
     #: One of :data:`PROTEIN_STYLES`.
     style_protein: str = "spheres"
+    #: Style for the **focused** receptor residues of an interaction emphasis.
+    #: ``ball_stick`` is the workbench default (bright spheres over every atom of the
+    #: interacting residue).  ``sticks`` / ``wireframe`` draw only the bond cylinders,
+    #: so the highlighted amino acids read as a skeletal (line) representation and stay
+    #: visually distinct from a ball-and-stick ligand.
+    focus_protein_style: str = "ball_stick"
+    #: With an interaction focus active, draw the **whole** ligand in the focused
+    #: ball-and-stick emphasis (bright, equal-sized atoms + bonds) instead of only
+    #: the ligand atoms named by a contact.  Default ``False`` keeps the original
+    #: atom-level emphasis; set it to ``True`` to make the complete ligand read as
+    #: one uniformly highlighted molecule against stick residues and dimmed protein.
+    focus_whole_ligand: bool = False
+    #: Multiplier for the atom-sphere radii of the focused **ligand** only. 1.0 is
+    #: the original emphasis size; values below 1 give a sleeker ball-and-stick
+    #: ligand that leaves nearby stick residues visible instead of burying them.
+    focus_ligand_scale: float = 1.0
+    #: Multiplier for atom-sphere radii of the focused **receptor** residues. Only
+    #: matters when those residues are drawn with balls (focus_protein_style
+    #: "ball_stick"); sticks/wireframe have no spheres.
+    focus_protein_scale: float = 1.0
+    #: Optional per-element RGB overrides for the focused receptor residues, e.g.
+    #: ``{"C": (0.20, 0.78, 0.59), "N": ..., "O": ...}``.  Both the bond cylinders
+    #: and the emphasis spheres use it; unlisted elements keep the CPK colour.
+    focus_protein_palette: Optional[dict] = None
+    #: Optional per-element RGB overrides for the focused ligand (bonds + spheres).
+    focus_ligand_palette: Optional[dict] = None
     #: One of :data:`LIGAND_STYLES`.
     style_ligand: str = "ball_stick"
     show_axes: bool = False
@@ -604,10 +633,17 @@ class Scene:
     #: Property colours (the surface's hydrophobicity or potential) are *not*
     #: touched: they mean something, and lightening them would change the map.
     light_background: bool = False
+    #: Optional single RGB colour for the whole cartoon (helix, strand and loop).
+    #: ``None`` keeps the secondary-structure palette; a grey here gives the clean
+    #: white-ribbon look of a publication figure.
+    cartoon_color: Optional[Tuple[float, float, float]] = None
 
     # -- annotations --------------------------------------------------------
     #: :class:`odock.analysis.Interaction` objects, drawn as dashed lines.
     interactions: List[object] = None  # type: ignore[assignment]
+    #: Optional per-kind colour overrides for interaction dashes and markers, e.g.
+    #: ``{"hbond": (0.95, 0.93, 0.05, 0.98)}``.  Values may be RGB or RGBA tuples.
+    interaction_palette: Optional[dict] = None
     #: Ligand atom indices to highlight (e.g. the picked atom).
     highlight: List[int] = None  # type: ignore[assignment]
     #: (point_a, point_b, label) measurement segments in Å.
@@ -671,6 +707,15 @@ class Scene:
     interaction_focus: List[object] = None  # type: ignore[assignment]
     #: How far the non-focused part of the structure recedes, 0.0–1.0.
     focus_dim: float = 0.72
+    #: Light the scene from the camera itself (a headlight at the eye) instead of
+    #: the default slightly upper-right key light.
+    light_from_camera: bool = False
+    #: Exposure multiplier for all lit geometry. 1.0 leaves shading unchanged;
+    #: values above 1.0 brighten the scene without touching the clear colour.
+    brightness: float = 1.0
+    #: Scale factor for the interaction dash tubes (coloured core and its dark
+    #: outline). 1.0 is the default 3-px-wide dash; 1/3 makes a 1-px hairline.
+    interaction_dash_scale: float = 1.0
 
     # -- the molecular surface ---------------------------------------------
     #: The built surface (an :class:`odock.gui.surface.Surface`), or ``None``.
@@ -1283,8 +1328,12 @@ def _arrow_heads(points, codes, frames, colors, half_width) -> np.ndarray:
     return np.concatenate(pieces, axis=0)
 
 
-def build_cartoon_mesh(atoms) -> np.ndarray:
-    """The secondary-structure cartoon: helix ribbons, strand arrows, loops."""
+def build_cartoon_mesh(atoms, uniform_color=None) -> np.ndarray:
+    """The secondary-structure cartoon: helix ribbons, strand arrows, loops.
+
+    ``uniform_color`` (an RGB tuple) paints helix, strand and loop the same colour
+    instead of the secondary-structure palette.
+    """
     points, residues, kept = ca_trace(atoms)
     if len(points) < 2:
         return np.zeros((0, 9), dtype="f4")
@@ -1297,9 +1346,13 @@ def build_cartoon_mesh(atoms) -> np.ndarray:
     widths, thickness = _group_sizes(codes_per_sample)
     widths = _blend(widths, 2)
     thickness = _blend(thickness, 2)
-    colors = _color_ramp(
-        codes_per_sample, len(points), np.asarray(source, dtype="f8")
-    )
+    if uniform_color is not None:
+        colours = np.asarray(uniform_color, dtype="f8").reshape(1, 3)
+        colors = np.tile(colours, (len(smooth), 1))
+    else:
+        colors = _color_ramp(
+            codes_per_sample, len(points), np.asarray(source, dtype="f8")
+        )
     frames = rotation_minimising_frames(smooth)
     body = _sweep(smooth, widths, thickness, colors, sides=RIBBON_SIDES, frames=frames)
     heads = _arrow_heads(smooth, codes_per_sample, frames, colors, widths)
@@ -1452,8 +1505,13 @@ def build_bond_mesh(
     double_offset: float = 0.09,
     hide_carbon_hydrogen: bool = False,
     index_map=None,
+    color_overrides=None,
 ) -> np.ndarray:
     """Two-tone cylinders for every perceived bond.
+
+    ``color_overrides`` optionally maps element symbols to RGB tuples, replacing
+    the default CPK colour for that element (used by the reference-style focus
+    palettes, e.g. yellow ligand carbons or teal residue carbons).
 
     A bond is split at its midpoint: each half carries the CPK colour of the
     atom it starts from, which is the standard ball-and-stick look and makes it
@@ -1466,7 +1524,12 @@ def build_bond_mesh(
     if len(positions) == 0:
         return np.zeros((0, 9), dtype="f4")
     symbols = [str(getattr(a, "element", "") or "C") for a in atoms]
-    palette = np.array([element_color(s) for s in symbols], dtype="f8")
+    if color_overrides:
+        palette = np.array(
+            [color_overrides.get(s, element_color(s)) for s in symbols], dtype="f8"
+        )
+    else:
+        palette = np.array([element_color(s) for s in symbols], dtype="f8")
 
     starts: List[np.ndarray] = []
     ends: List[np.ndarray] = []
@@ -1528,25 +1591,31 @@ def build_group_mesh(
     *,
     index_map=None,
     sides: int = STICK_SIDES,
+    cartoon_color=None,
+    color_overrides=None,
 ) -> np.ndarray:
     """The triangle mesh for one style of one group (``[]`` when not needed).
 
     ``index_map`` maps a bond's atom index onto a position in ``atoms`` so the
     receptor distance cut-off can drop bonds that leave the visible set.
+    ``cartoon_color`` / ``color_overrides`` are optional palette controls used by
+    the reference-style rendering; their defaults reproduce the original look.
     """
     if style == "cartoon":
-        return build_cartoon_mesh(atoms)
+        return build_cartoon_mesh(atoms, uniform_color=cartoon_color)
     if style == "ribbon":
         return build_ribbon_mesh(atoms)
     if style == "tube":
         return build_tube_mesh(atoms)
     if style == "ball_stick":
         return build_bond_mesh(
-            atoms, bonds, radius=0.12, sides=sides, caps=False, index_map=index_map
+            atoms, bonds, radius=0.12, sides=sides, caps=False,
+            index_map=index_map, color_overrides=color_overrides,
         )
     if style == "sticks":
         return build_bond_mesh(
-            atoms, bonds, radius=0.15, sides=sides, caps=False, index_map=index_map
+            atoms, bonds, radius=0.15, sides=sides, caps=False,
+            index_map=index_map, color_overrides=color_overrides,
         )
     if style == "wireframe":
         return build_bond_mesh(
@@ -1558,6 +1627,7 @@ def build_group_mesh(
             double_offset=0.07,
             hide_carbon_hydrogen=True,
             index_map=index_map,
+            color_overrides=color_overrides,
         )
     return np.zeros((0, 9), dtype="f4")
 
@@ -1719,6 +1789,16 @@ class Renderer:
                 (self.handle_buffer, "3f 4f/i", "in_center", "in_radius_color"),
             ],
         )
+        # Programmes built from SPHERE_FS / MESH_FS carry the exposure uniform.
+        # Give it a neutral default now, so every pass that never touches lighting
+        # keeps rendering exactly as before.
+        for _lit_program in (
+            self.sphere_prog,
+            self.mesh_prog,
+            self.overlay_prog,
+            self.handle_prog,
+        ):
+            _lit_program["u_brightness"].value = 1.0
         self.handle_positions: List[tuple] = []
         self._handle_uploaded = -1
         #: How many handle spheres the last frame drew (0 with the grips off).
@@ -2051,9 +2131,16 @@ class Renderer:
         else:
             raw_receptor, raw_ligand = self._focus_from_interactions()
             receptor = self._expand_residues(raw_receptor)
-            ligand = sorted({i for i in raw_ligand if 0 <= i < len(self.scene.ligand)})
+            if getattr(self.scene, "focus_whole_ligand", False) and raw_ligand:
+                # Emphasise the complete ligand as ball-and-stick: every atom becomes
+                # a focus atom, while only the atoms a contact names keep the larger
+                # "key" radius (the rest use the ordinary focus radius).
+                ligand = list(range(len(self.scene.ligand)))
+                keys_ligand = sorted({i for i in raw_ligand if 0 <= i < len(self.scene.ligand)})
+            else:
+                ligand = sorted({i for i in raw_ligand if 0 <= i < len(self.scene.ligand)})
+                keys_ligand = list(ligand)
             keys_receptor = sorted({i for i in raw_receptor if 0 <= i < len(self.scene.receptor)})
-            keys_ligand = list(ligand)
         self._focus_receptor = receptor
         self._focus_ligand = ligand
         self._focus_key_receptor = keys_receptor
@@ -2142,12 +2229,27 @@ class Renderer:
         # ``index_map`` maps a global atom index onto the subset position, so a
         # bond with an un-focused end is skipped by build_group_mesh.
         index_map = [position.get(i, -1) for i in range(len(atoms))]
+        # Focused *receptor* residues may be drawn as pure bond geometry (sticks or
+        # wireframe) while the ligand stays ball-and-stick -- which keeps the amino
+        # acids visibly distinct from the ligand.  Anything else falls back to the
+        # original ball-and-stick emphasis.
+        focus_style = "ball_stick"
+        if which == "receptor":
+            requested = str(getattr(self.scene, "focus_protein_style", "ball_stick") or "ball_stick")
+            requested = requested.strip().lower()
+            focus_style = requested if requested in ("sticks", "wireframe") else "ball_stick"
+        palette = (
+            getattr(self.scene, "focus_protein_palette", None)
+            if which == "receptor"
+            else getattr(self.scene, "focus_ligand_palette", None)
+        )
         mesh = build_group_mesh(
             subset,
             bonds,
-            "ball_stick",
+            focus_style,
             index_map=index_map,
             sides=sides,
+            color_overrides=palette,
         )
         self._upload_focus_mesh(which, mesh)
 
@@ -2212,7 +2314,7 @@ class Renderer:
         program = self.mesh_prog
         program["u_mvp"].write(np.ascontiguousarray(mvp.T, dtype="f4").tobytes())
         program["u_view"].write(np.ascontiguousarray(view.T, dtype="f4").tobytes())
-        program["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(program)
         program["u_alpha"].value = alpha
         program["u_dim"].value = 0.0
         # ModernGL's ``depth_mask`` is write-only, so the state is restored
@@ -2247,6 +2349,7 @@ class Renderer:
                 style,
                 index_map=index_map,
                 sides=RECEPTOR_STICK_SIDES,
+                cartoon_color=getattr(self.scene, "cartoon_color", None),
             )
             self._upload_mesh("receptor", mesh)
             self._focus_geometry("receptor")
@@ -2510,7 +2613,7 @@ class Renderer:
         prog["u_view"].write(np.ascontiguousarray(view.T, dtype="f4").tobytes())
         prog["u_proj"].write(np.ascontiguousarray(proj.T, dtype="f4").tobytes())
         # A headlight slightly above and to the left of the camera.
-        prog["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(prog)
         prog["u_alpha"].value = 1.0
         # Front clip, in camera space so it survives orbiting: the plane sits
         # just in front of the ligand's nearest atom, which keeps the whole
@@ -2676,7 +2779,7 @@ class Renderer:
         program["u_proj"].write(
             np.ascontiguousarray(self._last_proj.T, dtype="f4").tobytes()
         )
-        program["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(program)
         program["u_alpha"].value = float(alpha)
         # An overlay is never part of the dimmed mass: the selection and the
         # emphasised site must read at full strength.
@@ -2784,6 +2887,20 @@ class Renderer:
         allowed = self._drawn_atom_ids(which)
         return allowed is None or id(atoms[index]) in allowed
 
+    def _light_view(self):
+        """Key-light direction in view space: a headlight at the eye, or the default."""
+        if getattr(self.scene, "light_from_camera", False):
+            return (0.0, 0.0, 1.0)
+        return (0.35, 0.45, 0.82)
+
+    def _apply_lighting(self, program) -> None:
+        """Set the key-light direction and the exposure multiplier for one pass."""
+        program["u_light_view"].value = self._light_view()
+        try:
+            program["u_brightness"].value = float(getattr(self.scene, "brightness", 1.0))
+        except KeyError:
+            pass
+
     def _draw_focus(self, mvp: np.ndarray, view: np.ndarray) -> None:
         """Draw the emphasised interaction site, un-dimmed and on top.
 
@@ -2802,7 +2919,7 @@ class Renderer:
         program["u_dim"].value = 0.0
         program["u_mvp"].write(np.ascontiguousarray(mvp.T, dtype="f4").tobytes())
         program["u_view"].write(np.ascontiguousarray(view.T, dtype="f4").tobytes())
-        program["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(program)
         program["u_alpha"].value = 1.0
         self.focus_mesh_drawn = {"receptor": False, "ligand": False}
         for which in ("receptor", "ligand"):
@@ -2822,6 +2939,17 @@ class Renderer:
 
         entries = []
         key_entries = []
+        # The bright atom spheres belong to the ball-and-stick emphasis.  When the
+        # focused receptor is drawn as sticks/wireframe, its amino acids get bond
+        # geometry only and the ligand keeps the spheres -- the contrast the user
+        # asked for.
+        receptor_focus_style = str(
+            getattr(self.scene, "focus_protein_style", "ball_stick") or "ball_stick"
+        ).strip().lower()
+        receptor_has_balls = receptor_focus_style not in ("sticks", "wireframe")
+        ligand_palette = getattr(self.scene, "focus_ligand_palette", None) or {}
+        protein_palette = getattr(self.scene, "focus_protein_palette", None) or {}
+        protein_scale = float(getattr(self.scene, "focus_protein_scale", 1.0) or 1.0)
         for which, indices, keys, atoms in (
             (
                 "receptor",
@@ -2840,23 +2968,36 @@ class Renderer:
                 continue
             if which == "ligand" and not self.scene.show_ligand:
                 continue
+            if which == "receptor" and not receptor_has_balls:
+                continue
             for index in indices:
                 if not (0 <= index < len(atoms)):
                     continue
                 atom = atoms[index]
                 base = element_radius(atom.element) * BALL_STICK_SCALE
+                element = str(getattr(atom, "element", "") or "C")
+                if which == "ligand":
+                    base *= float(getattr(self.scene, "focus_ligand_scale", 1.0) or 1.0)
+                    palette = ligand_palette
+                else:
+                    base *= protein_scale
+                    palette = protein_palette
                 if index in keys:
                     # The two atoms the contact names: the hottest thing in the
                     # frame apart from the dash itself.
                     radius = base * FOCUS_KEY_BOOST + FOCUS_PADDING
-                    key_entries.append(
-                        (atom.x, atom.y, atom.z, radius, *focus_key_color(atom.element))
+                    rgb = (
+                        tuple(palette.get(element, focus_key_color(element)))
+                        if palette else focus_key_color(element)
                     )
+                    key_entries.append((atom.x, atom.y, atom.z, radius, *rgb))
                 else:
                     radius = base * FOCUS_BOOST + FOCUS_PADDING
-                    entries.append(
-                        (atom.x, atom.y, atom.z, radius, *focus_color(atom.element))
+                    rgb = (
+                        tuple(palette.get(element, focus_color(element)))
+                        if palette else focus_color(element)
                     )
+                    entries.append((atom.x, atom.y, atom.z, radius, *rgb))
         # The named pair goes last so it is drawn over the rest of its residue.
         self.focus_sphere_count = self._overlay_draw(
             "focus", entries + key_entries, 1.0, self._clip_front
@@ -2958,7 +3099,7 @@ class Renderer:
         program = self.mesh_prog
         program["u_mvp"].write(np.ascontiguousarray(mvp.T, dtype="f4").tobytes())
         program["u_view"].write(np.ascontiguousarray(view.T, dtype="f4").tobytes())
-        program["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(program)
         program["u_alpha"].value = 1.0
         vao.render(moderngl.TRIANGLES, vertices=vertices)
 
@@ -2982,7 +3123,7 @@ class Renderer:
         self.handle_prog["u_proj"].write(
             np.ascontiguousarray(self._last_proj.T, dtype="f4").tobytes()
         )
-        self.handle_prog["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(self.handle_prog)
         self.handle_prog["u_alpha"].value = 1.0
         self.handle_vao.render(moderngl.TRIANGLES, vertices=6, instances=len(entries))
 
@@ -3103,6 +3244,10 @@ class Renderer:
                 skipped += 1
                 continue
             color = INTERACTION_COLORS.get(kind, (0.8, 0.8, 0.8, 0.9))
+            overrides = getattr(self.scene, "interaction_palette", None) or {}
+            if kind in overrides:
+                custom = tuple(overrides[kind])
+                color = custom if len(custom) == 4 else (*custom[:3], 0.95)
             ra = receptor[a]
             rb = ligand[b]
             pa = (ra.x, ra.y, ra.z)
@@ -3183,6 +3328,12 @@ class Renderer:
         if abs(projection[1, 1]) < 1e-9:  # pragma: no cover - degenerate camera
             return
         matrix = np.asarray(view, dtype="f8")
+        # Dash weight: 1.0 = the default 3-px tube; 1/3 = a 1-px hairline.  Scaling
+        # the radius (and the minimum outline rim) keeps the dark under-stroke in
+        # proportion so a thin dash still reads on light and dark canvases.
+        dash_scale = float(getattr(self.scene, "interaction_dash_scale", 1.0) or 1.0)
+        if not np.isfinite(dash_scale) or dash_scale <= 0.0:
+            dash_scale = 1.0
         starts: List[np.ndarray] = []
         ends: List[np.ndarray] = []
         radii: List[float] = []
@@ -3205,10 +3356,10 @@ class Renderer:
             if depth <= 1e-4:
                 continue  # behind the camera
             world_per_pixel = 2.0 * depth / (projection[1, 1] * max(height, 1))
-            radius = 0.5 * self.INTERACTION_PIXELS * world_per_pixel
+            radius = 0.5 * self.INTERACTION_PIXELS * dash_scale * world_per_pixel
             starts.append(start)
             ends.append(end)
-            radii.append(min(0.6, max(0.008, radius)))
+            radii.append(min(0.6, max(0.008 * dash_scale, radius)))
             colors.append(colour)
         if not starts:
             self.interaction_vertices = 0
@@ -3222,7 +3373,7 @@ class Renderer:
         program["u_dim"].value = 0.0
         program["u_mvp"].write(np.ascontiguousarray(mvp.T, dtype="f4").tobytes())
         program["u_view"].write(np.ascontiguousarray(view.T, dtype="f4").tobytes())
-        program["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(program)
         program["u_alpha"].value = 1.0
 
         # The dark under-stroke first, the coloured core over it. The outline is
@@ -3231,7 +3382,10 @@ class Renderer:
         # near surface is always in front of the outline's and the depth test
         # leaves only the rim visible. Without the push the fatter cylinder
         # would simply occlude the core it is meant to frame.
-        outline_radii = radii_array * self.INTERACTION_OUTLINE_SCALE + self.INTERACTION_OUTLINE_MIN
+        outline_radii = (
+            radii_array * self.INTERACTION_OUTLINE_SCALE
+            + self.INTERACTION_OUTLINE_MIN * dash_scale
+        )
         outline = _cylinders(
             self._push_from_camera(starts_array, outline_radii - radii_array),
             self._push_from_camera(ends_array, outline_radii - radii_array),
@@ -3514,7 +3668,7 @@ class Renderer:
         self.handle_prog["u_proj"].write(
             np.ascontiguousarray(self._last_proj.T, dtype="f4").tobytes()
         )
-        self.handle_prog["u_light_view"].value = (0.35, 0.45, 0.82)
+        self._apply_lighting(self.handle_prog)
         self.handle_prog["u_alpha"].value = 1.0
         self.handle_vao.render(moderngl.TRIANGLES, vertices=6, instances=len(entries))
         self.handle_count = len(entries)
@@ -3691,3 +3845,95 @@ class Renderer:
             except Exception:  # pragma: no cover
                 pass
             self._ssao_fbo = None
+
+# -- box-handle picking ---------------------------------------------------------
+#
+# The renderer already draws six face-centre handles on the search box and reports their
+# world positions; what was missing was any way to *hit* them. Two functions, both pure
+# (numpy only), because the property that matters is testable without a GL context and the
+# tolerance has to be in **screen pixels** rather than world units -- a world-space radius
+# shrinks with zoom, so the same handle becomes impossible to grab when the camera pulls
+# back, and imitates a "range limit" the user cannot see the cause of.
+
+#: Grab radius, in screen pixels. Generous on purpose: a near miss must still orbit the
+#: camera, and a stingy radius makes the box feel un-grabbable rather than precise.
+HANDLE_GRAB_RADIUS_PX = 14.0
+
+
+def project_to_screen(camera, width: int, height: int, point):
+    """``(x_px, y_px, w)`` for a world point; ``w <= 0`` means it is behind the camera."""
+    view = camera.view()
+    proj = camera.projection(width, height)
+    clip = (proj @ view) @ np.array([float(point[0]), float(point[1]), float(point[2]), 1.0])
+    w = float(clip[3])
+    if abs(w) < 1e-9:  # pragma: no cover - degenerate camera
+        return float("nan"), float("nan"), 0.0
+    ndc = clip[:3] / w
+    return (
+        float((ndc[0] + 1.0) * 0.5 * max(width, 1)),
+        float((1.0 - ndc[1]) * 0.5 * max(height, 1)),
+        w,
+    )
+
+
+def box_handle_under_cursor(
+    camera, width: int, height: int, x: float, y: float, handles,
+    radius_px: float = HANDLE_GRAB_RADIUS_PX,
+):
+    """The name of the box handle under ``(x, y)``, or ``None`` for a miss.
+
+    ``handles`` is what :meth:`Renderer.box_handle_positions` returns: ``[(name, point)]``.
+    A miss returning ``None`` is the important half -- the caller then orbits, so a cursor
+    that is slightly off a handle must not swallow the drag.
+    """
+    best = None
+    best_distance = float("inf")
+    for name, point in handles:
+        sx, sy, w = project_to_screen(camera, width, height, point)
+        if w <= 0.0 or not (np.isfinite(sx) and np.isfinite(sy)):
+            continue
+        distance = float(np.hypot(sx - x, sy - y))
+        if distance <= radius_px and distance < best_distance:
+            best, best_distance = name, distance
+    return best
+
+def axis_drag_delta(camera, width: int, height: int, point, axis: int, dx: float, dy: float) -> float:
+    """World distance along ``axis`` for a screen drag ``(dx, dy)`` at ``point``.
+
+    A handle drag has to answer "I moved the cursor 20 px, how much is that in A along this
+    axis". Projecting two points a unit apart on the axis gives the axis's screen direction
+    **and** its pixels-per-unit in one measurement, so the answer is zoom-independent without
+    a second calibration step.
+
+    Returns ``0.0`` when the axis points straight at the camera: there the projection is a
+    point, and a drag cannot express motion along it -- refusing is better than dividing by a
+    near-zero length and letting the box jump.
+    """
+    sx0, sy0, w0 = project_to_screen(camera, width, height, point)
+    tip = [float(point[0]), float(point[1]), float(point[2])]
+    tip[axis] += 1.0
+    sx1, sy1, w1 = project_to_screen(camera, width, height, tip)
+    if w0 <= 0.0 or w1 <= 0.0 or not (np.isfinite(sx0) and np.isfinite(sx1)):
+        return 0.0
+    ux, uy = sx1 - sx0, sy1 - sy0
+    length = float(np.hypot(ux, uy))
+    if length < 1e-6:
+        return 0.0
+    return (dx * (ux / length) + dy * (uy / length)) / length
+
+
+def resized_box(center, size, axis: int, sign: int, delta: float, floor: float = 2.0):
+    """``(center, size)`` after dragging one face ``delta`` along ``axis``.
+
+    The **opposite face stays put**: the box grows where the handle is pulled, rather than
+    growing symmetrically about its centre, which is what a handle drag means to a user.
+    The floor is applied to the size, and the centre is recomputed from the fixed face, so a
+    box pinned at the minimum cannot drift.
+    """
+    new_size = [float(v) for v in size]
+    new_center = [float(v) for v in center]
+    new_size[axis] = max(float(floor), float(size[axis]) + sign * float(delta))
+    # Recompute from the fixed face so clamping cannot move the box.
+    fixed_face = float(center[axis]) - sign * float(size[axis]) / 2.0
+    new_center[axis] = fixed_face + sign * new_size[axis] / 2.0
+    return tuple(new_center), tuple(new_size)

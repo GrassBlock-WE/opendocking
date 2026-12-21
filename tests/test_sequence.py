@@ -698,11 +698,13 @@ def _former_handle_points(box):
 
 
 def test_a_fresh_window_draws_nothing(qapp):
-    """No structures means an empty view: no stray cube and no handle atoms.
+    """No structures means an empty view: no box, no stray cube and no handles.
 
-    The window used to push the placeholder grid spin values (0 / 2 Å) into the
+    The window used to push the placeholder grid spin values (0 / 2 A) into the
     scene while the menus were built, which drew a small cube with six orange
-    face-centre spheres on an otherwise blank view.
+    face-centre spheres on an otherwise blank view.  In the multi-box collection
+    the editor placeholders still stay in the spin boxes, and no box exists until
+    one is asked for.
     """
     from odock.gui import i18n
     from odock.gui.app import DockingWorkbench, _configure_surface_format
@@ -717,6 +719,7 @@ def test_a_fresh_window_draws_nothing(qapp):
         renderer = window.viewport.renderer
         require_gl(window.viewport)
         assert window.scene.box is None
+        assert len(window.boxes) == 0, "a fresh window owns no search box"
         assert window.scene.selection == []
         assert (getattr(window.scene, "ghost_ligand", None) or []) == []
         assert window.scene.show_axes is False
@@ -726,21 +729,27 @@ def test_a_fresh_window_draws_nothing(qapp):
         assert renderer.mesh_ligand_vertices == 0
         assert not window.chk_box.isChecked() and not window.box_action.isChecked()
         # The placeholders are still in the spin boxes, they just stay there.
-        assert window.spins["size_x"].value() == 0.0
+        assert window.spins["size_x"].value() == 2.0
         assert window.spins["center_x"].value() == 0.0
 
         window._new_project()
-        assert window.scene.box is None
+        assert window.scene.box is None and len(window.boxes) == 0
         window.set_language("zh")
-        assert window.scene.box is None, "a rebuild must not re-seed the box"
+        assert window.scene.box is None and len(window.boxes) == 0, (
+            "a rebuild must not re-seed a box"
+        )
         window.set_language("en")
-        assert window.scene.box is None
+        assert window.scene.box is None and len(window.boxes) == 0
 
-        # A box appears exactly when it is asked for.
+        # A box appears exactly when it is asked for: ticking the box control
+        # creates the first one from the editor fields. Unticking it only hides
+        # the box; the entry stays in the collection.
         window._toggle_box(True)
         assert window.scene.box is not None and window._box_visible
+        assert len(window.boxes) == 1
         window._toggle_box(False)
         assert window.scene.box is None
+        assert len(window.boxes) == 1 and not window._box_visible
     finally:
         i18n.set_language("en")
         window.close()
@@ -1111,23 +1120,27 @@ def test_changing_the_pose_keeps_every_camera_number_and_the_clip(window):
     i18n.set_language("en")
 
 
-def test_the_viewport_drags_never_move_the_box(window):
-    """Orbit, pan and picking keep working; no drag touches the search box.
+def test_viewport_drags_orbit_pan_and_only_a_handle_resizes_the_active_box(window):
+    """Orbit, pan and picking never move a box; dragging a face handle resizes it.
 
-    The box is read-only in the 3-D view — the Grid tab's centre / size / spacing
-    fields (and the menu actions: Fit to ligand, Centre on ligand, Align to
-    residue, Detect pockets, Whole protein) are the only things that set it — so
-    a drag from anywhere, including a former face handle, leaves it alone.
+    0.5.0 restored direct handle editing on the **active** visible box: the face
+    centres are real drag targets now, keeping the opposite face fixed. A drag
+    from anywhere else still orbits, right-drag still pans, and a shift-drag still
+    orbits; none of those move or create a box. Pick selection stays on a click.
     """
     viewport = window.viewport
     qapp = QtWidgets.QApplication.instance()
     viewport.frame_all()
     qapp.processEvents()
     camera = viewport.camera
+    active = window.boxes.active()
+    assert active is not None and active.visible, "the demo starts with a visible box"
+    box_count = len(window.boxes)
+    before_any = (tuple(active.center), tuple(active.size))
 
     # A press point that is not near any face centre, so step 1 really is a plain
-    # orbit drag. The face centres come from the box itself, so this does not
-    # depend on the renderer still exposing drag handles.
+    # orbit drag.  Face centres come from the box itself, so this does not depend
+    # on the renderer exposing drag handles.
     grips = [
         _project(viewport, point) for point in _former_handle_points(window.scene.box)
     ]
@@ -1147,12 +1160,13 @@ def test_the_viewport_drags_never_move_the_box(window):
             break
     assert free is not None, "no point free of the box's face centres"
 
-    # 1. a left drag from a handle-free point orbits — and selects nothing.
+    # 1. a left drag from a handle-free point orbits - and selects nothing.
     azimuth = camera.azimuth
     _drag_view(viewport, free, QtCore.QPoint(free.x() + 120, free.y() + 40))
     qapp.processEvents()
     assert camera.azimuth != azimuth, "a left drag must orbit the camera"
     assert window.sequence.selected_keys() == [], "a drag must not select an atom"
+    assert (tuple(window.boxes.active().center), tuple(window.boxes.active().size)) == before_any
 
     # 2. a right drag pans.
     target = tuple(camera.target)
@@ -1164,13 +1178,9 @@ def test_the_viewport_drags_never_move_the_box(window):
     )
     qapp.processEvents()
     assert tuple(camera.target) != target, "a right drag must pan the camera"
+    assert (tuple(window.boxes.active().center), tuple(window.boxes.active().size)) == before_any
 
     # 3. shift+left drag orbits like a plain drag and leaves the box alone.
-    box_before = (tuple(window.scene.box[0]), tuple(window.scene.box[1]))
-    spins_before = (
-        window.spins["center_x"].value(),
-        window.spins["size_x"].value(),
-    )
     azimuth = camera.azimuth
     _drag_view(
         viewport,
@@ -1180,33 +1190,60 @@ def test_the_viewport_drags_never_move_the_box(window):
     )
     qapp.processEvents()
     assert camera.azimuth != azimuth, "a shift drag must orbit now"
-    assert (tuple(window.scene.box[0]), tuple(window.scene.box[1])) == box_before
+    assert (tuple(window.boxes.active().center), tuple(window.boxes.active().size)) == before_any
 
-    # 4. a drag starting on a former face handle changes nothing either: the box
-    #    is read-only in the view (the Grid fields and the menu actions set it).
-    centre, size = window.scene.box
-    former_handle = (centre[0] + size[0] / 2.0, centre[1], centre[2])
-    handle_point = _project(viewport, former_handle)
+    # 4. a drag starting on the active box's +x face handle resizes it along x,
+    #    holding the opposite (-x) face fixed. Other boxes and other axes stay put.
+    active = window.boxes.active()
+    box_before = (tuple(active.center), tuple(active.size))
+    handle_world = (
+        box_before[0][0] + box_before[1][0] / 2.0,
+        box_before[0][1],
+        box_before[0][2],
+    )
+    handle_point = _project(viewport, handle_world)
     _drag_view(
-        viewport, handle_point, QtCore.QPoint(handle_point.x() + 60, handle_point.y())
+        viewport,
+        handle_point,
+        QtCore.QPoint(handle_point.x() + 60, handle_point.y()),
     )
     qapp.processEvents()
-    assert (tuple(window.scene.box[0]), tuple(window.scene.box[1])) == box_before
-    assert (
-        window.spins["center_x"].value(),
-        window.spins["size_x"].value(),
-    ) == spins_before, "a drag must not write the box back into the Grid fields"
+    after = window.boxes.active()
+    assert after.id == active.id, "a handle drag edits the active box, not a new one"
+    assert len(window.boxes) == box_count
+    assert after.size[0] > box_before[1][0] + 0.5, "the +x face must move outward"
+    assert after.center[0] - after.size[0] / 2.0 == pytest.approx(
+        box_before[0][0] - box_before[1][0] / 2.0, abs=1e-3
+    ), "the opposite face must stay fixed"
+    assert after.center[1:] == pytest.approx(box_before[0][1:], abs=1e-4)
+    assert after.size[1:] == pytest.approx(box_before[1][1:], abs=1e-4)
 
-    # 5. the Grid tab's fields are the documented way to change it. The spin
-    #    boxes carry three decimals, so allow for their rounding.
-    window.spins["center_x"].setValue(spins_before[0] + 2.5)
+    # The whole handle drag is one undo step and restores the box exactly.
+    assert window.undo() is True
+    restored = window.boxes.active()
+    assert tuple(restored.center) == pytest.approx(box_before[0], abs=1e-3)
+    assert tuple(restored.size) == pytest.approx(box_before[1], abs=1e-3)
+
+    # 5. the Grid tab's spin fields remain the precise path. They carry three
+    #    decimals, so allow for their rounding; the change lands on the active box
+    #    and nowhere else.
+    active = window.boxes.active()
+    edit_before = (tuple(active.center), tuple(active.size))
+    window.spins["center_x"].setValue(edit_before[0][0] + 2.5)
     qapp.processEvents()
-    assert window.scene.box[0][0] == pytest.approx(
-        box_before[0][0] + 2.5, abs=2e-3
+    assert window.boxes.active().center[0] == pytest.approx(
+        edit_before[0][0] + 2.5, abs=2e-3
     )
-    window.spins["size_x"].setValue(box_before[1][0] + 3.0)
+    assert tuple(window.boxes.active().center[1:]) == pytest.approx(
+        edit_before[0][1:], abs=2e-3
+    )
+    window.spins["size_x"].setValue(edit_before[1][0] + 3.0)
     qapp.processEvents()
-    assert window.scene.box[1][0] == pytest.approx(box_before[1][0] + 3.0, abs=2e-3)
+    assert window.boxes.active().size[0] == pytest.approx(edit_before[1][0] + 3.0, abs=2e-3)
+    assert tuple(window.boxes.active().size[1:]) == pytest.approx(
+        edit_before[1][1:], abs=2e-3
+    )
+    assert window.scene.box is not None
 
 
 def test_the_interaction_focus_is_sticky_across_poses(window):

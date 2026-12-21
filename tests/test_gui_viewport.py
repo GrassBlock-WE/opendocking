@@ -1491,3 +1491,106 @@ def test_the_interaction_focus_emphasises_the_site_and_clears(qapp):
     qapp.processEvents()
     assert renderer.focus_receptor_atoms == 0
     window.close()
+
+# ---------------------------------------------------------------------------
+# reference-style figure controls (0.5.1)
+# ---------------------------------------------------------------------------
+
+
+def test_the_reference_figure_controls_draw_yellow_ligand_teal_sticks_on_black(qapp):
+    """Whole-ligand ball-and-stick + teal stick residues, on a pure black frame.
+
+    Pixel evidence, not just flags: the yellow ligand carbons and teal residue
+    carbons must both actually appear, while the receptor emphasis must draw
+    *no* atom spheres (bond-only sticks).
+    """
+    window = DockingWorkbench(receptor=HELIX_AND_STRAND, ligand=LIGAND_PDBQT)
+    window.resize(640, 480)
+    window.show()
+    qapp.processEvents()
+    require_gl(window.viewport)
+    renderer = window.viewport.renderer
+    scene = window.scene
+    scene.interactions = []
+    scene.interaction_focus = [_Contact(0, 0)]
+    scene.style_protein = "cartoon"
+    scene.cartoon_color = (0.87, 0.87, 0.87)
+    scene.focus_protein_style = "sticks"
+    scene.focus_protein_palette = {
+        "C": (0.20, 0.78, 0.59), "N": (0.16, 0.20, 0.85), "O": (0.86, 0.24, 0.22),
+    }
+    scene.focus_whole_ligand = True
+    scene.focus_ligand_scale = 0.65
+    scene.focus_ligand_palette = {
+        "C": (0.90, 0.88, 0.04), "N": (0.20, 0.24, 0.90), "O": (0.86, 0.22, 0.22),
+    }
+    scene.focus_dim = 0.15
+    scene.show_receptor = True
+    scene.show_ligand = True
+    label_x = sum(a.x for a in scene.ligand) / len(scene.ligand)
+    label_y = sum(a.y for a in scene.ligand) / len(scene.ligand)
+    label_z = sum(a.z for a in scene.ligand) / len(scene.ligand)
+    camera = window.viewport.camera
+    camera.target = (label_x, label_y, label_z)
+    camera.distance = 14.0
+    camera.azimuth = 0.6
+    camera.elevation = 0.3
+    camera.fov = 45.0
+    window.viewport.refresh(upload_receptor=True)
+    qapp.processEvents()
+
+    # Whole ligand becomes focus atoms; with sticks on the receptor, the only
+    # focus spheres are the ligand's own atoms (one per ligand atom).
+    assert renderer.focus_ligand_atoms == len(scene.ligand) == 5
+    assert renderer.focus_sphere_count == len(scene.ligand)
+    assert renderer.focus_mesh_receptor_vertices > 0
+    assert renderer.focus_mesh_ligand_vertices > 0
+
+    data = renderer.render_image(camera, 420, 320, background=(0.0, 0.0, 0.0, 1.0))
+    pixels = np.frombuffer(data, dtype="u1").reshape(320, 420, 3).astype(int)
+    red, green, blue = pixels[..., 0], pixels[..., 1], pixels[..., 2]
+    yellow = (red - blue > 80) & (green - blue > 70) & (red > 130) & (green > 110)
+    teal = (green - red > 35) & (green > 80) & (blue > 55)
+    assert int(yellow.sum()) > 80, f"yellow ligand pixels: {int(yellow.sum())}"
+    assert int(teal.sum()) > 15, f"teal residue pixels: {int(teal.sum())}"
+    window.close()
+
+
+def test_cartoon_uniform_colour_paints_every_vertex_one_colour(qapp):
+    """`cartoon_color` replaces the secondary-structure palette; None keeps it."""
+    from odock.gui.viewport import build_cartoon_mesh
+
+    atoms = parse_pdbqt(HELIX_AND_STRAND)[0].atoms
+    default = build_cartoon_mesh(atoms)
+    grey = build_cartoon_mesh(atoms, uniform_color=(0.87, 0.87, 0.87))
+    assert default.shape == grey.shape and len(grey) > 0
+    assert len(np.unique(np.round(default[:, 6:9], 3), axis=0)) > 1
+    colours = np.unique(np.round(grey[:, 6:9], 3), axis=0)
+    assert colours.shape == (1, 3)
+    assert np.allclose(colours[0], (0.87, 0.87, 0.87))
+
+
+def test_headlight_and_brightness_are_opt_in_and_measurably_brighten_the_frame(qapp):
+    """Camera headlight is (0,0,1) and an exposure above 1 raises frame luminance."""
+    window = DockingWorkbench(receptor=HELIX_AND_STRAND, ligand=LIGAND_PDBQT)
+    window.resize(640, 480)
+    window.show()
+    qapp.processEvents()
+    require_gl(window.viewport)
+    renderer = window.viewport.renderer
+    scene = window.scene
+    assert renderer._light_view() == (0.35, 0.45, 0.82)
+    scene.light_from_camera = True
+    assert renderer._light_view() == (0.0, 0.0, 1.0)
+
+    scene.brightness = 1.0
+    base = _rendered_frame(window)
+    scene.brightness = 1.3
+    bright = _rendered_frame(window)
+
+    def mean_luma(frame):
+        return float((0.299 * frame[..., 0] + 0.587 * frame[..., 1] + 0.114 * frame[..., 2]).mean())
+
+    before, after = mean_luma(base), mean_luma(bright)
+    assert after > before * 1.04, f"mean luminance {before:.1f} -> {after:.1f}"
+    window.close()

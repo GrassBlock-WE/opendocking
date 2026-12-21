@@ -38,7 +38,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from . import dashboard, dialogs, i18n
+from . import dashboard, dialogs, i18n, viewport
 from .. import protocol
 from .i18n import tr
 from .sequence import SequenceTrack
@@ -256,6 +256,14 @@ class ViewportWidget(QtWidgets.QWidget):
     #: status bar, which reports the atom the user is pointing at.
     atomHovered = QtCore.pyqtSignal(object)
 
+    # Box-handle drag. The widget measures the geometry -- it owns the camera and the
+    # renderer's handle positions -- and the window owns the collection and the undo
+    # stack, so the two cannot disagree about what a resize *is*. Three phases because
+    # "one drag is one undo step" cannot be expressed by a single continuous signal.
+    boxResizeStarted = QtCore.pyqtSignal()
+    boxResizeDragged = QtCore.pyqtSignal(int, int, float)  # axis, sign, world delta
+    boxResizeFinished = QtCore.pyqtSignal()
+
     MODE_ORBIT = "orbit"
     MODE_MEASURE = "measure"
     MODE_BOND = "bond"
@@ -279,6 +287,11 @@ class ViewportWidget(QtWidgets.QWidget):
         #: release can tell a click (select) from a drag (orbit/pan/box).
         self._press_pos = None
         self._drag_length = 0.0
+        # Box-handle drag state. `None` means no drag is in progress, which is what
+        # `_emit_box_resize` and the release path both test.
+        self._resize_press: Optional[tuple] = None
+        self._resize_axis = 0
+        self._resize_sign = 1
         self._gl_error: Optional[str] = None
         self._render_error: Optional[str] = None
         self.mode = self.MODE_ORBIT
@@ -1257,13 +1270,25 @@ class ViewportWidget(QtWidgets.QWidget):
                 self.atomsPicked.emit(list(self._selection))
             return
 
-        # The search box is read-only in the 3-D view: the Grid tab's centre /
-        # size / spacing fields, and the menu actions that set the box (Fit to
-        # ligand, Centre on ligand, Align to residue, Detect pockets, Whole
-        # protein), are the only ways to change it. A drag therefore never moves
-        # or resizes it — shift is just a click modifier (add to the selection)
-        # and a shift+drag orbits like any other left drag.
+        # The search box **is** editable in the 3-D view: its six face-centre handles
+        # can be dragged, keeping the opposite face fixed. This reverses the previous
+        # rule ("the box is read-only in the 3-D view") because a user reported the
+        # result of it -- that the size felt adjustable only within a small range, and
+        # that two boxes could not be given usefully different sizes. The Grid fields
+        # and the menu actions remain the precise path; the handles are the direct one.
+        #
+        # The grab is tested in **screen pixels** and a miss falls through to orbit, so
+        # a cursor slightly off a handle still rotates the camera. Handles that swallow
+        # the drag would make the camera unusable near the box, which is worse than
+        # having none. A hidden box draws no handles, so it cannot be grabbed either.
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            handle = self._box_handle_at(x, y)
+            if handle is not None:
+                self._resize_axis, self._resize_sign = handle
+                self._resize_press = (x, y)
+                self._drag_mode = "box-resize"
+                self.boxResizeStarted.emit()
+                return
             self._drag_mode = "orbit"
         elif event.button() == QtCore.Qt.MouseButton.RightButton:
             self._drag_mode = "pan"
@@ -1277,6 +1302,10 @@ class ViewportWidget(QtWidgets.QWidget):
         self._last_pos = None
         self._press_pos = None
         self._drag_length = 0.0
+        if pressed == "box-resize":
+            self._resize_press = None
+            self.boxResizeFinished.emit()
+            return
         # A click that did not turn into a drag, with the orbit tool active,
         # picks the atom under the cursor. The measure and bond tools own their
         # presses (they consumed them in mousePressEvent), and a box *resize*
@@ -1346,6 +1375,9 @@ class ViewportWidget(QtWidgets.QWidget):
         self._last_pos = event.position()
         self._drag_length += abs(delta.x()) + abs(delta.y())
 
+        if self._drag_mode == "box-resize":
+            self._emit_box_resize(event)
+            return
         if self._drag_mode == "orbit":
             self.camera.azimuth -= delta.x() * 0.01
             self.camera.elevation = max(
@@ -1364,6 +1396,44 @@ class ViewportWidget(QtWidgets.QWidget):
             self.atomHovered.emit(None)
             self.update()
         super().leaveEvent(event)
+
+    def _box_handle_at(self, x: float, y: float):
+        """``(axis, sign)`` for the box handle under the cursor, or ``None``.
+
+        ``None`` is the load-bearing answer: the caller then orbits, so a near miss
+        rotates the camera instead of silently doing nothing or resizing the box by a
+        stray pixel.
+        """
+        if self.renderer is None:
+            return None
+        handles = self.renderer.box_handle_positions()
+        if not handles:
+            return None
+        width, height = self._device_size()
+        name = viewport.box_handle_under_cursor(self.camera, width, height, x, y, handles)
+        if name is None:
+            return None
+        return ("x", "y", "z").index(name[0]), (-1 if name[1] == "-" else 1)
+
+    def _emit_box_resize(self, event) -> None:
+        """Measure the drag at the cursor and report it; geometry only, no model.
+
+        Measured from the **press** position rather than accumulated per move, so a
+        rounding error cannot accumulate into a box that drifts away from the cursor.
+        """
+        if self.renderer is None or self._resize_press is None or self.scene.box is None:
+            return
+        center, size = self.scene.box
+        axis, sign = self._resize_axis, self._resize_sign
+        point = [float(center[0]), float(center[1]), float(center[2])]
+        point[axis] += sign * float(size[axis]) / 2.0
+        x, y = self._device_pos(event)
+        width, height = self._device_size()
+        delta = viewport.axis_drag_delta(
+            self.camera, width, height, point, axis,
+            x - self._resize_press[0], y - self._resize_press[1],
+        )
+        self.boxResizeDragged.emit(int(axis), int(sign), float(delta))
 
     def _update_hover(self, event) -> None:
         """Pick the atom under the cursor, throttled, and report changes."""
@@ -3453,6 +3523,9 @@ class DockingWorkbench(QtWidgets.QMainWindow):
         self.viewport.bondPicked.connect(self._on_bond_picked)
         self.viewport.atomClicked.connect(self._on_atom_clicked)
         self.viewport.atomHovered.connect(self._on_atom_hovered)
+        self.viewport.boxResizeStarted.connect(self._on_box_resize_started)
+        self.viewport.boxResizeDragged.connect(self._on_box_resized)
+        self.viewport.boxResizeFinished.connect(self._on_box_resize_finished)
         self.viewport.set_theme(self.color_theme)
 
         # The residue ruler sits directly under the 3-D view, always visible, so
@@ -3690,9 +3763,23 @@ class DockingWorkbench(QtWidgets.QMainWindow):
         ):
             label = QtWidgets.QLabel(tr(f"grid.{key}"))
             spin = QtWidgets.QDoubleSpinBox()
-            spin.setRange(-999.0, 999.0)
+            if key.startswith("size_"):
+                # A size is a length, so it cannot be negative -- and `_push_box` floors it
+                # at 2 A. Putting the same floor on the *field* means the spinner never
+                # displays a number the model will silently replace: a field that accepts 0
+                # and then stores 2 is the "I typed it and it changed by itself" shape.
+                spin.setRange(2.0, 999.0)
+                # The centre's 0.5 A step was being used for a length too, so 20 A -> 300 A
+                # was **560 arrow presses**. A user nudging with the arrows experiences that
+                # as "the size can only be adjusted within a small range", even though the
+                # field accepts 300 (measured: 20 -> 60 -> 150 -> 300 recorded exactly, with
+                # no clamp anywhere). Coarser step, plus Qt's acceleration for a held arrow.
+                spin.setSingleStep(1.0)
+                spin.setAccelerated(True)
+            else:
+                spin.setRange(-999.0, 999.0)
+                spin.setSingleStep(0.5)
             spin.setDecimals(3)
-            spin.setSingleStep(0.5)
             spin.valueChanged.connect(self._on_box_spin)
             form.addWidget(label, row // 3, (row % 3) * 2)
             form.addWidget(spin, row // 3, (row % 3) * 2 + 1)
@@ -5722,6 +5809,46 @@ class DockingWorkbench(QtWidgets.QMainWindow):
 
     def _on_box_spin(self) -> None:
         self._push_box()
+
+    def _on_box_resize_started(self) -> None:
+        """Capture the collection once, so the whole drag is one undo step.
+
+        The **geometry at press** is captured too, because the viewport reports the delta
+        from the press on every move rather than an incremental step. Applying that to the
+        live box would compound it: deltas of 4, 9 and 12 A would end at +25 A instead of
+        +12, and the box would run away from the cursor. Measured by
+        `test_a_handle_drag_resizes_with_the_opposite_face_fixed` before this was fixed.
+        """
+        self._box_drag_before = self.boxes.to_state()
+        active = self.boxes.active()
+        self._box_drag_origin = (
+            (tuple(active.center), tuple(active.size)) if active is not None else None
+        )
+
+    def _on_box_resized(self, axis: int, sign: int, delta: float) -> None:
+        """Apply a live drag step to the active box. Nothing is recorded here."""
+        active = self.boxes.active()
+        origin = getattr(self, "_box_drag_origin", None)
+        if active is None or origin is None:
+            return
+        center, size = viewport.resized_box(origin[0], origin[1], axis, sign, delta)
+        if tuple(center) == tuple(active.center) and tuple(size) == tuple(active.size):
+            return
+        self.boxes.move(active.id, center)
+        self.boxes.resize(active.id, size)
+        self._sync_boxes_view()
+
+    def _on_box_resize_finished(self) -> None:
+        """Record the drag as a single step -- never merged across separate drags."""
+        before = getattr(self, "_box_drag_before", None)
+        self._box_drag_before = None
+        self._box_drag_origin = None
+        if before is None:
+            return
+        after = self.boxes.to_state()
+        if before == after:
+            return
+        self._record(tr("undo.resize_box"), {"boxes": before}, {"boxes": after})
 
     def _toggle_box(self, checked: bool) -> None:
         """Show/hide the **active** box. Rendering only: it is never removed.
